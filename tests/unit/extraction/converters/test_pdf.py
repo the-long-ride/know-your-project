@@ -1,0 +1,98 @@
+import pytest
+
+from know_your_project.extraction.converters import DocumentConversionError, pdf
+from know_your_project.extraction.converters.pdf import PdfConverter, docling_available
+
+_NO_TEXT_NOTE = "(no extractable text: scanned PDF; enable Docling OCR via the documents extra)"
+
+
+def _pdf(pages: list[str]) -> bytes:
+    """Build a PDF with one page per string and a correct xref table."""
+    first_page = 4  # objects 1-3 are catalog, page tree and font
+    kids = " ".join(f"{first_page + 2 * index} 0 R" for index in range(len(pages)))
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    for index, text in enumerate(pages):
+        content_id = first_page + 2 * index + 1
+        stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode() if text else b""
+        objects.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>".encode()
+        )
+        objects.append(
+            f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream"
+        )
+
+    body = b"%PDF-1.4\n"
+    offsets: list[int] = []
+    for number, obj in enumerate(objects, start=1):
+        offsets.append(len(body))
+        body += f"{number} 0 obj\n".encode() + obj + b"\nendobj\n"
+    xref_at = len(body)
+    body += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode()
+    body += b"".join(f"{offset:010d} 00000 n \n".encode() for offset in offsets)
+    body += (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n"
+    ).encode()
+    return body
+
+
+def _minimal_pdf(text: str) -> bytes:
+    return _pdf([text])
+
+
+async def test_text_pdf_renders_pages() -> None:
+    text = await PdfConverter(use_docling=False).convert(_minimal_pdf("Retry policy"), "a.pdf")
+
+    assert "## Page 1" in text
+    assert "Retry policy" in text
+
+
+async def test_pdf_without_text_layer_returns_note() -> None:
+    text = await PdfConverter(use_docling=False).convert(_minimal_pdf(""), "scan.pdf")
+
+    assert text == _NO_TEXT_NOTE
+
+
+async def test_corrupt_pdf_raises_conversion_error() -> None:
+    with pytest.raises(DocumentConversionError):
+        await PdfConverter(use_docling=False).convert(b"%PDF-garbage", "bad.pdf")
+
+
+async def test_pages_beyond_cap_are_noted(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pdf, "_MAX_PAGES", 2)
+
+    text = await PdfConverter(use_docling=False).convert(
+        _pdf(["One", "Two", "Three", "Four", "Five"]), "long.pdf"
+    )
+
+    assert "## Page 2" in text
+    assert "Three" not in text
+    assert text.endswith("(3 more pages not shown)")
+
+
+async def test_docling_path_is_used_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pdf, "_docling_markdown", lambda data, name: "# From Docling")
+
+    text = await PdfConverter(use_docling=True).convert(_minimal_pdf("ignored"), "a.pdf")
+
+    assert text == "# From Docling"
+
+
+async def test_docling_failure_is_mapped_to_conversion_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(data: bytes, name: str) -> str:
+        raise RuntimeError("model crashed")
+
+    monkeypatch.setattr(pdf, "_docling_markdown", fail)
+
+    with pytest.raises(DocumentConversionError):
+        await PdfConverter(use_docling=True).convert(_minimal_pdf("x"), "a.pdf")
+
+
+def test_docling_available_reports_a_bool() -> None:
+    assert isinstance(docling_available(), bool)
