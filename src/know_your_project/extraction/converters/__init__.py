@@ -52,6 +52,12 @@ class DocumentConverters:
         return None
 
 
+# Repeated from the converter classes, which cannot be imported to read them when
+# their library is missing.
+_SPREADSHEET_SUFFIXES = (".xlsx",)
+_PDF_SUFFIXES = (".pdf",)
+
+
 def _installed(*modules: str) -> bool:
     return any(importlib.util.find_spec(module) is not None for module in modules)
 
@@ -66,26 +72,31 @@ def default_converters(
 ) -> DocumentConverters:
     """Every converter whose library is installed.
 
-    The libraries live in the optional `documents` extra, so one that is missing
-    is skipped and reported, and its files stay ignored as before, rather than
-    failing startup.
+    The libraries live in the optional `documents` extra, so a converter whose
+    library (openpyxl, pypdf) is missing is skipped and reported, and its files stay
+    ignored as before, rather than failing startup.
     """
-    # Imported here: each converter module imports this package for
-    # DocumentConversionError, so a top-level import would be circular.
-    from know_your_project.extraction.converters.image import ImageConverter
-    from know_your_project.extraction.converters.pdf import PdfConverter, docling_available
-    from know_your_project.extraction.converters.spreadsheet import SpreadsheetConverter
-
+    # Each converter module is imported inside its own branch: spreadsheet and pdf
+    # import their library at module level, so importing them without the extra
+    # installed would raise. (It would also be circular at the top of this file,
+    # since they import DocumentConversionError from here.)
     converters: list[DocumentConverter] = []
     if _installed("openpyxl"):
+        from know_your_project.extraction.converters.spreadsheet import SpreadsheetConverter
+
         converters.append(SpreadsheetConverter(max_rows_per_sheet=max_rows_per_sheet))
     else:
-        _audit_unavailable(SpreadsheetConverter.suffixes)
-    # pypdf alone is enough for text PDFs; Docling adds OCR for scanned ones.
-    if _installed("docling", "pypdf"):
+        _audit_unavailable(_SPREADSHEET_SUFFIXES)
+    # pypdf is the baseline backend and is imported unconditionally by the PDF
+    # converter; Docling is an optional upgrade on top (OCR for scanned PDFs).
+    if _installed("pypdf"):
+        from know_your_project.extraction.converters.pdf import PdfConverter, docling_available
+
         converters.append(PdfConverter(use_docling=docling_available()))
     else:
-        _audit_unavailable(PdfConverter.suffixes)
+        _audit_unavailable(_PDF_SUFFIXES)
+    from know_your_project.extraction.converters.image import ImageConverter
+
     converters.append(
         ImageConverter(
             base_url=base_url,
