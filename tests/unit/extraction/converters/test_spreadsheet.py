@@ -1,3 +1,4 @@
+import asyncio
 from io import BytesIO
 
 import pytest
@@ -86,3 +87,25 @@ async def test_pipe_and_newline_in_cells_are_escaped() -> None:
 async def test_corrupt_workbook_raises_conversion_error() -> None:
     with pytest.raises(DocumentConversionError):
         await SpreadsheetConverter(max_rows_per_sheet=10).convert(b"not a zip", "b.xlsx")
+
+
+async def test_far_away_cell_does_not_make_scan_unbounded() -> None:
+    workbook = Workbook()
+    sheet = workbook.active
+    assert sheet is not None
+    sheet.append(["Item", "Cost"])
+    for index in range(5):
+        sheet.append([f"row{index}", index])
+    # A stray cell in the far corner makes the declared dimension huge.
+    sheet["XFD1048576"] = "x"
+
+    text = await asyncio.wait_for(
+        SpreadsheetConverter(max_rows_per_sheet=2).convert(_xlsx(workbook), "b.xlsx"),
+        timeout=30,
+    )
+
+    assert "| Item | Cost |" in text
+    assert "| row0 | 0 |" in text
+    assert "| row1 | 1 |" in text
+    assert "| row2 |" not in text
+    assert "more rows not shown" in text

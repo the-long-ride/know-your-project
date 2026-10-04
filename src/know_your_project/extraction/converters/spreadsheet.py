@@ -1,11 +1,17 @@
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from io import BytesIO
 from typing import Any
 
 from openpyxl import load_workbook  # type: ignore[import-untyped]
 
 from know_your_project.extraction.converters import DocumentConversionError
+
+# Untrusted sheets can declare a huge dimension (one stray cell at XFD1048576), and openpyxl
+# then pads every row out to it. Bound the scan so a conversion cannot run away; to_thread
+# work cannot be cancelled once started.
+_MAX_SCAN_ROWS = 10_000
+_MAX_COLUMNS = 100
 
 
 def _is_blank(value: object) -> bool:
@@ -46,14 +52,25 @@ class SpreadsheetConverter:
 
     def _sheet(self, sheet: Any) -> str:
         heading = f"## {sheet.title}"
-        # Fully blank rows (often just styled cells) carry nothing, so they are skipped.
-        rows = (row for row in sheet.iter_rows(values_only=True) if not all(map(_is_blank, row)))
-        header = next(rows, None)
+        scanned = 0
+
+        def rows() -> Iterator[tuple[object, ...]]:
+            nonlocal scanned
+            # Fully blank rows (often just styled cells) carry nothing, so they are skipped.
+            for row in sheet.iter_rows(
+                max_row=_MAX_SCAN_ROWS, max_col=_MAX_COLUMNS, values_only=True
+            ):
+                scanned += 1
+                if not all(map(_is_blank, row)):
+                    yield row
+
+        source = rows()
+        header = next(source, None)
         if header is None:
             return f"{heading}\n\n(empty sheet)"
         body: list[tuple[object, ...]] = []
         hidden = 0
-        for row in rows:
+        for row in source:
             if len(body) < self._max_rows:
                 body.append(row)
             else:
@@ -67,6 +84,9 @@ class SpreadsheetConverter:
         )
         lines = [_row(header, width), "| " + " | ".join(["---"] * width) + " |"]
         lines += [_row(row, width) for row in body]
-        if hidden:
+        if scanned >= _MAX_SCAN_ROWS:
+            # The scan stopped early, so there is no exact count of what was left out.
+            lines.append("\n(more rows not shown)")
+        elif hidden:
             lines.append(f"\n({hidden} more rows not shown)")
         return f"{heading}\n\n" + "\n".join(lines)
