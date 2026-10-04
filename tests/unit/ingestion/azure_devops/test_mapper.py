@@ -75,3 +75,10 @@ def test_work_item_content_is_redacted() -> None:
     })
     assert "ola@example.no" not in artifact.content
     assert "[email]" in artifact.content
+
+
+def test_multi_paragraph_comment_stays_in_one_bullet() -> None:
+    artifact = work_item_artifact(ProjectId("p"), {
+        "id": 1, "rev": 1, "fields": {"System.Title": "T"},
+    }, comments=["<p>one</p><p>two</p>", "<p> </p>", "<p>c2</p>"])
+    assert "## Comments\n- one\n  two\n- c2" in artifact.content

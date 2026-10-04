@@ -59,6 +59,13 @@ def _section(title: str, body: str) -> str | None:
     return f"## {title}\n{body}" if body else None
 
 
+def _comment_bullet(text: str) -> str:
+    # One bullet per comment: paragraph breaks are dropped and continuation lines
+    # indented so a multi-paragraph comment can't be mistaken for several entries.
+    first, *rest = (line for line in text.splitlines() if line)
+    return "\n".join([f"- {first}", *(f"  {line}" for line in rest)])
+
+
 def _attachments_body(items: Sequence[ConvertedAttachment]) -> str:
     return "\n".join(
         f"### {item.name}\n{item.text if item.text is not None else _FAILED_PLACEHOLDER}"
@@ -80,14 +87,14 @@ def work_item_artifact(
         f"title: {f.get('System.Title') or ''}",
         f"state: {f.get('System.State') or ''}",
     ])
-    comment_texts = [t for t in (html_to_text(c) for c in comments) if t]
+    comment_bullets = [_comment_bullet(t) for t in (html_to_text(c) for c in comments) if t]
     sections = [
         _section("Description", html_to_text(f.get("System.Description") or "")),
         _section(
             "Acceptance criteria",
             html_to_text(f.get("Microsoft.VSTS.Common.AcceptanceCriteria") or ""),
         ),
-        _section("Comments", "\n".join(f"- {t}" for t in comment_texts)),
+        _section("Comments", "\n".join(comment_bullets)),
         _section("Images", _attachments_body(images)),
         _section("Attachments", _attachments_body(attachments)),
     ]
