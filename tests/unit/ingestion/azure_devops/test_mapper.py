@@ -89,6 +89,28 @@ def test_multi_paragraph_comment_stays_in_one_bullet() -> None:
     assert "## Comments\n- one\n  two\n- c2" in artifact.content
 
 
+_MENTION = (
+    '<a href="#" data-vss-mention="version:2.0,00000000-0000-0000-0000-000000000000">'
+    "@Test Person</a>"
+)
+
+
+def test_mentions_are_masked_in_description_and_comments() -> None:
+    artifact = work_item_artifact(ProjectId("p"), {
+        "id": 1, "rev": 1,
+        "fields": {
+            "System.Title": "T",
+            "System.Description": (
+                f'<p>Ask {_MENTION} or <a href="https://x.test/doc">the doc</a></p>'
+            ),
+        },
+    }, comments=[f"<p>{_MENTION} please review</p><p>second paragraph</p>", "<p>plain</p>"])
+    assert "Test Person" not in artifact.content
+    assert "## Description\nAsk [mention] or the doc" in artifact.content
+    expected = "## Comments\n- [mention] please review\n  second paragraph\n- plain"
+    assert expected in artifact.content
+
+
 _GUID = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
 _ORG_ATTACHMENT = f"https://dev.azure.com/acme/P/_apis/wit/attachments/{_GUID}"
 

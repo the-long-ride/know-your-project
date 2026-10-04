@@ -48,6 +48,9 @@ def _changed_at(fields: dict[str, Any]) -> datetime:
 def html_to_text(html: str) -> str:
     """Strip Azure DevOps rich-text HTML to plain text, keeping block and <br> breaks."""
     soup = BeautifulSoup(html, "lxml")
+    # An @mention renders the person's display name, which is personal data.
+    for mention in soup.find_all("a", attrs={"data-vss-mention": True}):
+        mention.replace_with("[mention]")
     # get_text("\n") would split inline markup such as <b>Retry</b> failed across
     # lines, so line breaks are inserted explicitly only where HTML implies them.
     for br in soup.find_all("br"):

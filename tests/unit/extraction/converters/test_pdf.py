@@ -51,10 +51,15 @@ async def test_text_pdf_renders_pages() -> None:
     assert "Retry policy" in text
 
 
-async def test_pdf_without_text_layer_returns_note() -> None:
+async def test_pdf_without_text_layer_returns_note(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(pdf, "audit", lambda event, **f: events.append((event, f)))
+
     text = await PdfConverter(use_docling=False).convert(_minimal_pdf(""), "scan.pdf")
 
     assert text == _NO_TEXT_NOTE
+    # File names can contain personal names, so the audit event carries none.
+    assert events == [("pdf_no_text", {})]
 
 
 async def test_corrupt_pdf_raises_conversion_error() -> None:

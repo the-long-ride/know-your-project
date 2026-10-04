@@ -58,7 +58,7 @@ class PdfConverter:
         except Exception as error:  # pypdf and Docling raise many unrelated types
             raise DocumentConversionError(f"Cannot read PDF {name!r}: {error}") from error
         if not text.strip():
-            audit("pdf_no_text", name=name)
+            audit("pdf_no_text")
             return _NO_TEXT_NOTE
         return text
 
