@@ -24,13 +24,22 @@ dependencies = [
   "uvicorn>=0.34",
 ]
 
+[project.optional-dependencies]
+documents = [
+  "openpyxl>=3.1,<4",
+  "pypdf>=5,<7",
+  "docling>=2,<3",
+]
+
 [project.scripts]
 kyp = "know_your_project.cli:main"
 
 [dependency-groups]
 dev = [
   "mypy>=1.14,<2",
+  "openpyxl>=3.1,<4",
   "pyinstaller>=6.11",
+  "pypdf>=5,<7",
   "pytest>=8.3,<10",
   "pytest-asyncio>=0.25,<2",
   "respx>=0.22,<1",
