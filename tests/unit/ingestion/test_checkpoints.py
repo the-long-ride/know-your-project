@@ -44,3 +44,17 @@ async def test_failures_table_from_before_attempt_counting_is_upgraded(tmp_path)
     await store.initialize()
     assert await store.retryable_failures("p", "r", "main", max_attempts=2) == {"a"}
     assert await store.set_failed("p", "r", "main", "a", True) == 2
+
+
+async def test_converted_attachment_cache_roundtrip(tmp_path) -> None:
+    from know_your_project.ingestion.checkpoints import SqliteCheckpointStore
+
+    store = SqliteCheckpointStore(str(tmp_path / "state.db"))
+    await store.initialize()
+    assert await store.get_converted_attachment("p", "abc") is None
+    await store.set_converted_attachment("p", "abc", "Login button")
+    assert await store.get_converted_attachment("p", "abc") == "Login button"
+    # Per project, and a later write replaces the earlier one.
+    assert await store.get_converted_attachment("other", "abc") is None
+    await store.set_converted_attachment("p", "abc", "Changed")
+    assert await store.get_converted_attachment("p", "abc") == "Changed"

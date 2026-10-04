@@ -2,6 +2,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
+from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -14,12 +15,21 @@ _BLOCK_TAGS = (
     "h1", "h2", "h3", "h4", "h5", "h6",
 )
 _FAILED_PLACEHOLDER = "(attachment could not be converted)"
+_ATTACHMENT_PATH = "/_apis/wit/attachments/"
+_DEFAULT_IMAGE_NAME = "image.png"
 
 
 @dataclass(frozen=True)
 class ConvertedAttachment:
     name: str
     text: str | None  # None = conversion failed, rendered as a placeholder
+
+
+@dataclass(frozen=True)
+class AttachmentRef:
+    attachment_id: str
+    url: str
+    name: str
 
 
 def _changed_at(fields: dict[str, Any]) -> datetime:
@@ -53,6 +63,52 @@ def html_to_text(html: str) -> str:
         if line or (kept and kept[-1]):
             kept.append(line)
     return "\n".join(kept).strip()
+
+
+def _attachment_id(url: str) -> str:
+    path = urlsplit(url).path
+    if _ATTACHMENT_PATH not in path:
+        return ""
+    return path.split(_ATTACHMENT_PATH, 1)[1].strip("/").rsplit("/", 1)[-1]
+
+
+def _single_line(name: str) -> str:
+    # The name becomes a heading in the artifact; a newline in it could forge sections.
+    return " ".join(name.split())
+
+
+def embedded_attachments(html: str) -> list[AttachmentRef]:
+    """Work-item attachments embedded as <img>, in document order.
+
+    Only the attachment path is matched, not the host: whether a URL may be
+    fetched is the client's decision, made where the request is sent.
+    """
+    refs: list[AttachmentRef] = []
+    for img in BeautifulSoup(html, "lxml").find_all("img"):
+        src = str(img.get("src") or "")
+        attachment_id = _attachment_id(src)
+        if not attachment_id:
+            continue
+        file_name = parse_qs(urlsplit(src).query).get("fileName", [""])[0]
+        refs.append(
+            AttachmentRef(attachment_id, src, _single_line(file_name) or _DEFAULT_IMAGE_NAME)
+        )
+    return refs
+
+
+def attached_files(payload: dict[str, Any]) -> list[AttachmentRef]:
+    """Files attached to a work item (relations of type AttachedFile)."""
+    refs: list[AttachmentRef] = []
+    for relation in payload.get("relations") or []:
+        if relation.get("rel") != "AttachedFile":
+            continue
+        url = str(relation.get("url") or "")
+        attachment_id = _attachment_id(url)
+        if not attachment_id:
+            continue
+        name = _single_line(str((relation.get("attributes") or {}).get("name") or ""))
+        refs.append(AttachmentRef(attachment_id, url, name or attachment_id))
+    return refs
 
 
 def _section(title: str, body: str) -> str | None:

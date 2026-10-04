@@ -1,11 +1,33 @@
 from unittest.mock import AsyncMock
 
+import httpx
+import pytest
+
 from know_your_project.domain.ids import ProjectId
+from know_your_project.extraction.converters import DocumentConversionError
+from know_your_project.extraction.llm import ModelServerUnavailableError
+from know_your_project.infrastructure.logging import add_audit_listener, remove_audit_listener
+from know_your_project.ingestion.azure_devops.client import (
+    DocumentTooLargeError,
+    ForeignAttachmentError,
+)
 from know_your_project.ingestion.reconciliation import ReconciliationService
 from know_your_project.ingestion.webhooks import (
     AzureDevOpsWebhookHandler,
     parse_work_item_event,
 )
+
+
+@pytest.fixture
+def audit_events():
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def listener(event: str, fields: dict[str, object]) -> None:
+        events.append((event, fields))
+
+    add_audit_listener(listener)
+    yield events
+    remove_audit_listener(listener)
 
 
 def work_item_payload(revision: int = 7) -> dict:
@@ -131,3 +153,236 @@ async def test_work_item_hook_routes_update_and_delete() -> None:
         {"eventType": "workitem.deleted", "resource": {"id": 42, "rev": 8}}
     ))
     reconciliation.delete_work_item.assert_awaited_once_with("payments", 42, revision="8")
+
+
+_ATTACHMENTS = "https://dev.azure.com/acme/P/_apis/wit/attachments"
+
+
+def _attachment_payload() -> dict:
+    payload = work_item_payload()
+    payload["fields"]["System.Description"] = (
+        f'<p>Flow</p><img src="{_ATTACHMENTS}/img1?fileName=flow.png">'
+    )
+    payload["relations"] = [
+        {"rel": "AttachedFile", "url": f"{_ATTACHMENTS}/file1", "attributes": {"name": "budget.xlsx"}},
+        {"rel": "AttachedFile", "url": f"{_ATTACHMENTS}/file2", "attributes": {"name": "notes.docx"}},
+    ]
+    return payload
+
+
+class _FakeConverters:
+    """Stands in for DocumentConverters: supports the three formats, echoes the name."""
+
+    def __init__(self) -> None:
+        self.convert = AsyncMock(side_effect=lambda data, name: f"text of {name}")
+
+    def supports(self, name: str) -> bool:
+        return name.lower().endswith((".png", ".xlsx", ".pdf"))
+
+
+def _attachment_service(
+    payload: dict, *, cached: dict[str, str] | None = None, converters: object | None = None
+) -> tuple[ReconciliationService, AsyncMock, AsyncMock, AsyncMock]:
+    client = AsyncMock()
+    client.get_work_item.return_value = payload
+    client.work_item_comments.return_value = []
+    client.attachment_bytes.return_value = b"bytes"
+    checkpoints = AsyncMock()
+    checkpoints.get.return_value = None
+    checkpoints.get_converted_attachment.side_effect = lambda project, attachment_id: (
+        (cached or {}).get(attachment_id)
+    )
+    pipeline = AsyncMock()
+    service = ReconciliationService(
+        client=client,
+        checkpoints=checkpoints,
+        pipeline=pipeline,
+        revision_store=AsyncMock(),
+        converters=_FakeConverters() if converters is None else converters,  # type: ignore[arg-type]
+    )
+    return service, client, checkpoints, pipeline
+
+
+async def test_attachments_and_images_are_converted_into_sections() -> None:
+    service, client, checkpoints, _ = _attachment_service(_attachment_payload())
+
+    artifact = await service.sync_work_item("payments", 42)
+
+    assert artifact is not None
+    assert "## Images\n### flow.png\ntext of flow.png" in artifact.content
+    assert "## Attachments\n### budget.xlsx\ntext of budget.xlsx" in artifact.content
+    # notes.docx has no converter, so it is neither downloaded nor listed.
+    assert "notes.docx" not in artifact.content
+    assert [c.args[0] for c in client.attachment_bytes.await_args_list] == [
+        f"{_ATTACHMENTS}/img1?fileName=flow.png",
+        f"{_ATTACHMENTS}/file1",
+    ]
+    cached = {c.args[1]: c.args[2] for c in checkpoints.set_converted_attachment.await_args_list}
+    assert cached == {"img1": "text of flow.png", "file1": "text of budget.xlsx"}
+
+
+async def test_cached_attachment_is_not_downloaded_again() -> None:
+    service, client, checkpoints, _ = _attachment_service(
+        _attachment_payload(), cached={"img1": "cached image", "file1": "cached sheet"}
+    )
+
+    artifact = await service.sync_work_item("payments", 42)
+
+    assert artifact is not None
+    assert "### flow.png\ncached image" in artifact.content
+    assert "### budget.xlsx\ncached sheet" in artifact.content
+    client.attachment_bytes.assert_not_awaited()
+    checkpoints.set_converted_attachment.assert_not_awaited()
+
+
+async def test_attachment_shared_by_description_and_relation_is_converted_once() -> None:
+    payload = work_item_payload()
+    payload["fields"]["System.Description"] = f'<img src="{_ATTACHMENTS}/same?fileName=flow.png">'
+    payload["fields"]["Microsoft.VSTS.Common.AcceptanceCriteria"] = (
+        f'<img src="{_ATTACHMENTS}/same?fileName=flow.png">'
+    )
+    payload["relations"] = [
+        {"rel": "AttachedFile", "url": f"{_ATTACHMENTS}/same", "attributes": {"name": "flow.png"}},
+    ]
+    service, client, checkpoints, _ = _attachment_service(payload)
+
+    artifact = await service.sync_work_item("payments", 42)
+
+    assert artifact is not None
+    assert artifact.content.count("### flow.png") == 1
+    assert "## Images\n### flow.png" in artifact.content
+    assert "## Attachments" not in artifact.content
+    assert client.attachment_bytes.await_count == 1
+    assert checkpoints.set_converted_attachment.await_count == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        DocumentTooLargeError("too big"),
+        DocumentConversionError("corrupt"),
+        httpx.ConnectError("down"),
+    ],
+)
+async def test_failed_attachment_does_not_fail_work_item(error: Exception, audit_events: list) -> None:
+    service, client, checkpoints, pipeline = _attachment_service(_attachment_payload())
+    client.attachment_bytes.side_effect = [b"bytes", error]
+
+    artifact = await service.sync_work_item("payments", 42)
+
+    assert artifact is not None
+    assert "### flow.png\ntext of flow.png" in artifact.content
+    assert "### budget.xlsx\n(attachment could not be converted)" in artifact.content
+    pipeline.persist_project_artifact.assert_awaited_once()
+    checkpoints.set.assert_awaited_once_with("payments", "__work_items__", "42", "7")
+    # Only the success is cached, so the failure is retried on the next revision.
+    assert [c.args[1] for c in checkpoints.set_converted_attachment.await_args_list] == ["img1"]
+    assert (
+        "attachment_conversion_failed",
+        {"attachment_id": "file1", "error_type": type(error).__name__},
+    ) in audit_events
+
+
+async def test_conversion_failure_is_not_cached() -> None:
+    service, _, checkpoints, _ = _attachment_service(_attachment_payload())
+    service._converters.convert.side_effect = DocumentConversionError("corrupt")  # type: ignore[union-attr]
+
+    artifact = await service.sync_work_item("payments", 42)
+
+    assert artifact is not None
+    assert artifact.content.count("(attachment could not be converted)") == 2
+    checkpoints.set_converted_attachment.assert_not_awaited()
+
+
+async def test_foreign_embedded_image_is_skipped(audit_events: list) -> None:
+    service, client, checkpoints, pipeline = _attachment_service(_attachment_payload())
+    client.attachment_bytes.side_effect = [ForeignAttachmentError("elsewhere"), b"bytes"]
+
+    artifact = await service.sync_work_item("payments", 42)
+
+    assert artifact is not None
+    assert "flow.png" not in artifact.content
+    assert "## Images" not in artifact.content
+    assert "### budget.xlsx\ntext of budget.xlsx" in artifact.content
+    pipeline.persist_project_artifact.assert_awaited_once()
+    checkpoints.set.assert_awaited_once()
+    assert ("attachment_skipped_foreign_host", {"attachment_id": "img1"}) in audit_events
+
+
+async def test_model_server_outage_stops_the_sync_so_a_rerun_resumes() -> None:
+    service, _, checkpoints, pipeline = _attachment_service(_attachment_payload())
+    service._converters.convert.side_effect = ModelServerUnavailableError("down")  # type: ignore[union-attr]
+
+    with pytest.raises(ModelServerUnavailableError):
+        await service.sync_work_item("payments", 42)
+
+    pipeline.persist_project_artifact.assert_not_awaited()
+    checkpoints.set.assert_not_awaited()
+
+
+async def test_attachments_ignored_when_conversion_disabled() -> None:
+    client = AsyncMock()
+    client.get_work_item.return_value = _attachment_payload()
+    client.work_item_comments.return_value = []
+    checkpoints = AsyncMock()
+    checkpoints.get.return_value = None
+    service = ReconciliationService(
+        client=client, checkpoints=checkpoints, pipeline=AsyncMock(), revision_store=AsyncMock()
+    )
+
+    artifact = await service.sync_work_item("payments", 42)
+
+    assert artifact is not None
+    client.attachment_bytes.assert_not_awaited()
+    checkpoints.get_converted_attachment.assert_not_awaited()
+    assert "## Images" not in artifact.content
+    assert "## Attachments" not in artifact.content
+
+
+async def test_attachments_per_work_item_are_capped_with_images_first(audit_events: list) -> None:
+    payload = work_item_payload()
+    payload["fields"]["System.Description"] = "".join(
+        f'<img src="{_ATTACHMENTS}/img{n}?fileName=i{n}.png">' for n in range(3)
+    )
+    payload["relations"] = [
+        {"rel": "AttachedFile", "url": f"{_ATTACHMENTS}/f{n}", "attributes": {"name": f"f{n}.pdf"}}
+        for n in range(20)
+    ]
+    service, client, _, _ = _attachment_service(payload)
+
+    artifact = await service.sync_work_item("payments", 42)
+
+    assert artifact is not None
+    assert client.attachment_bytes.await_count == 20
+    # All three images made the cut, so only the last three files were dropped.
+    assert artifact.content.count("### i") == 3
+    assert "### f16.pdf" in artifact.content
+    assert "### f17.pdf" not in artifact.content
+    assert ("attachments_truncated", {"work_item_id": 42, "skipped": 3}) in audit_events
+
+
+async def test_unavailable_comments_api_degrades_to_no_comments(audit_events: list) -> None:
+    service, client, checkpoints, pipeline = _attachment_service(work_item_payload())
+    request = httpx.Request("GET", "https://dev.azure.com/acme/P/_apis/wit/workItems/42/comments")
+    client.work_item_comments.side_effect = httpx.HTTPStatusError(
+        "forbidden", request=request, response=httpx.Response(403, request=request)
+    )
+
+    artifact = await service.sync_work_item("payments", 42)
+
+    assert artifact is not None
+    assert "## Comments" not in artifact.content
+    pipeline.persist_project_artifact.assert_awaited_once()
+    checkpoints.set.assert_awaited_once()
+    assert ("work_item_comments_unavailable", {"work_item_id": 42, "status": 403}) in audit_events
+
+
+async def test_comment_network_failure_still_propagates() -> None:
+    service, client, checkpoints, _ = _attachment_service(work_item_payload())
+    client.work_item_comments.side_effect = httpx.ConnectError("down")
+
+    with pytest.raises(httpx.ConnectError):
+        await service.sync_work_item("payments", 42)
+
+    checkpoints.set.assert_not_awaited()
+

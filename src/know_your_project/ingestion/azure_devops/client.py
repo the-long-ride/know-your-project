@@ -9,8 +9,17 @@ _DIFF_PAGE_SIZE = 1000
 _COMMENT_PAGE_SIZE = 200
 
 
+def _effective_port(url: httpx.URL) -> int:
+    # httpx reports no port when the URL uses the scheme's default.
+    return url.port or (80 if url.scheme == "http" else 443)
+
+
 class DocumentTooLargeError(ValueError):
     """A file is larger than the download cap, so it is not fetched in full."""
+
+
+class ForeignAttachmentError(ValueError):
+    """An attachment URL points somewhere other than the organisation, so it is not fetched."""
 
 
 class AzureDevOpsClient:
@@ -23,11 +32,17 @@ class AzureDevOpsClient:
         max_download_bytes: int = 20 * 1024 * 1024,
     ) -> None:
         self._max_download_bytes = max_download_bytes
+        org = httpx.URL(base_url)
+        self._org_host = org.host.lower()
+        self._org_port = _effective_port(org)
         self._root = f"{base_url.rstrip('/')}/{project}/_apis"
         encoded = base64.b64encode(f":{token}".encode()).decode()
         self._client = httpx.AsyncClient(
             headers={"Authorization": f"Basic {encoded}"},
             timeout=60,
+            # Every request carries the PAT, so a redirect must never be followed
+            # (it could lead anywhere); a 3xx surfaces as an HTTPStatusError instead.
+            follow_redirects=False,
         )
 
     async def _get_json(
@@ -127,10 +142,9 @@ class AzureDevOpsClient:
 
     async def file_bytes(self, repository: str, path: str, version: str) -> bytes:
         """Raw bytes of a file, for binary formats that file_text would mangle."""
-        async with self._client.stream(
-            "GET",
+        return await self._download(
             f"{self._root}/git/repositories/{repository}/items",
-            params={
+            {
                 "path": path,
                 "versionDescriptor.version": version,
                 "versionDescriptor.versionType": "commit",
@@ -139,21 +153,64 @@ class AzureDevOpsClient:
                 "$format": "octetStream",
                 "api-version": "7.1",
             },
-        ) as response:
+            label=path,
+        )
+
+    async def attachment_bytes(self, url: str) -> bytes:
+        """Raw bytes of a work-item attachment, fetched only from the organisation.
+
+        The URL comes from work-item HTML or relations, i.e. from whoever can edit
+        the work item, and the client sends the PAT with every request. So it is
+        checked before anything is sent, not after.
+        """
+        target = self._organisation_url(url)
+        # Merged into the URL, not passed as params: params would replace the
+        # query it already has (fileName, ...).
+        return await self._download(
+            target.copy_merge_params({"api-version": "7.1"}), None, label=target.path
+        )
+
+    def _organisation_url(self, url: str) -> httpx.URL:
+        # Parsed with httpx, the parser the request is then made with: a second
+        # parser (urllib) can read the same string as a different host, e.g. around
+        # backslashes, and that disagreement is the classic way past a host check.
+        try:
+            parsed = httpx.URL(url)
+            port = _effective_port(parsed)
+        except (httpx.InvalidURL, ValueError) as exc:
+            raise ForeignAttachmentError("attachment URL is not a valid absolute URL") from exc
+        if (
+            parsed.scheme != "https"
+            # `https://dev.azure.com@evil.example/` is really a request to
+            # evil.example; any userinfo is a disguise, since Azure DevOps never
+            # hands out such URLs.
+            or parsed.userinfo
+            or parsed.host.lower() != self._org_host
+            or port != self._org_port
+        ):
+            raise ForeignAttachmentError(
+                f"attachment is not on the organisation host {self._org_host}:{self._org_port}"
+            )
+        return parsed
+
+    async def _download(
+        self, url: str | httpx.URL, params: dict[str, str] | None, *, label: str
+    ) -> bytes:
+        async with self._client.stream("GET", url, params=params) as response:
             response.raise_for_status()
             # Checked before reading anything, so an oversized file costs no
             # download; the running total below covers a missing or wrong header.
             declared = response.headers.get("Content-Length", "")
             if declared.isdigit() and int(declared) > self._max_download_bytes:
                 raise DocumentTooLargeError(
-                    f"{path} is {declared} bytes, over the {self._max_download_bytes} byte limit"
+                    f"{label} is {declared} bytes, over the {self._max_download_bytes} byte limit"
                 )
             body = bytearray()
             async for chunk in response.aiter_bytes():
                 body.extend(chunk)
                 if len(body) > self._max_download_bytes:
                     raise DocumentTooLargeError(
-                        f"{path} is over the {self._max_download_bytes} byte limit"
+                        f"{label} is over the {self._max_download_bytes} byte limit"
                     )
             return bytes(body)
 
@@ -212,10 +269,12 @@ class AzureDevOpsClient:
             if token is not None:
                 params["continuationToken"] = token
             body = await self._get_json(f"wit/workItems/{work_item_id}/comments", params)
+            # A comment without text (a missing key, or null) is skipped rather
+            # than rendered as "None".
             comments.extend(
                 str(item["text"])
                 for item in body.get("comments", [])
-                if not item.get("isDeleted", False)
+                if not item.get("isDeleted", False) and item.get("text")
             )
             token = body.get("continuationToken")
             if not token:

@@ -6,6 +6,7 @@ from know_your_project.ingestion.azure_devops import client as client_module
 from know_your_project.ingestion.azure_devops.client import (
     AzureDevOpsClient,
     DocumentTooLargeError,
+    ForeignAttachmentError,
 )
 
 
@@ -250,3 +251,136 @@ async def test_work_item_comments_pages_and_skips_deleted() -> None:
 
     assert comments == ["a", "b"]
     assert first.calls.last.request.url.params["api-version"] == "7.1-preview.4"
+
+
+_ORG = "https://dev.azure.com/acme"
+
+
+@respx.mock
+async def test_attachment_bytes_downloads_from_org_host() -> None:
+    route = respx.get("https://dev.azure.com/acme/P/_apis/wit/attachments/abc").mock(
+        return_value=httpx.Response(200, content=b"\x89PNG")
+    )
+    client = AzureDevOpsClient(base_url=_ORG, project="P", token="t")
+
+    data = await client.attachment_bytes(
+        "https://dev.azure.com/acme/P/_apis/wit/attachments/abc?fileName=flow.png"
+    )
+    await client.aclose()
+
+    assert data == b"\x89PNG"
+    assert route.calls.last.request.url.params["fileName"] == "flow.png"
+    assert route.calls.last.request.headers["Authorization"].startswith("Basic ")
+
+
+@respx.mock
+async def test_attachment_bytes_allows_case_differences_and_explicit_default_port() -> None:
+    route = respx.get("https://dev.azure.com/acme/P/_apis/wit/attachments/abc").mock(
+        return_value=httpx.Response(200, content=b"ok")
+    )
+    client = AzureDevOpsClient(base_url=_ORG, project="P", token="t")
+
+    data = await client.attachment_bytes(
+        "HTTPS://DEV.Azure.COM:443/acme/P/_apis/wit/attachments/abc"
+    )
+    await client.aclose()
+
+    assert data == b"ok"
+    assert route.called
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://evil.example/_apis/wit/attachments/1",
+        # Look-alike hosts: a prefix match or a "contains" check would accept these.
+        "https://dev.azure.com.evil.example/acme/_apis/wit/attachments/1",
+        "https://evildev.azure.com/acme/_apis/wit/attachments/1",
+        # Userinfo tricks: the part before "@" is not the host that gets the request.
+        "https://dev.azure.com@evil.example/acme/_apis/wit/attachments/1",
+        "https://dev.azure.com:secret@evil.example/acme/_apis/wit/attachments/1",
+        "https://evil.example@dev.azure.com/acme/_apis/wit/attachments/1",
+        "https://dev.azure.com\\@evil.example/acme/_apis/wit/attachments/1",
+        # Same host on another port is another service.
+        "https://dev.azure.com:8443/acme/_apis/wit/attachments/1",
+        "https://dev.azure.com:notaport/acme/_apis/wit/attachments/1",
+        # Not absolute, or not a URL at all.
+        "/acme/_apis/wit/attachments/1",
+        "//evil.example/_apis/wit/attachments/1",
+        "evil.example/_apis/wit/attachments/1",
+        "",
+    ],
+)
+async def test_attachment_bytes_refuses_foreign_host(url: str) -> None:
+    route = respx.route().mock(return_value=httpx.Response(200, content=b"secret"))
+    client = AzureDevOpsClient(base_url=_ORG, project="P", token="t")
+
+    with pytest.raises(ForeignAttachmentError):
+        await client.attachment_bytes(url)
+    await client.aclose()
+
+    # Nothing may be sent at all: every request carries the PAT.
+    assert not route.called
+
+
+@respx.mock
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://dev.azure.com/acme/P/_apis/wit/attachments/1",
+        "ftp://dev.azure.com/acme/P/_apis/wit/attachments/1",
+    ],
+)
+async def test_attachment_bytes_refuses_http(url: str) -> None:
+    route = respx.route().mock(return_value=httpx.Response(200, content=b"secret"))
+    client = AzureDevOpsClient(base_url=_ORG, project="P", token="t")
+
+    with pytest.raises(ForeignAttachmentError):
+        await client.attachment_bytes(url)
+    await client.aclose()
+
+    assert not route.called
+
+
+@respx.mock
+async def test_attachment_bytes_does_not_follow_redirects() -> None:
+    elsewhere = respx.get("https://evil.example/steal").mock(
+        return_value=httpx.Response(200, content=b"secret")
+    )
+    respx.get("https://dev.azure.com/acme/P/_apis/wit/attachments/abc").mock(
+        return_value=httpx.Response(302, headers={"Location": "https://evil.example/steal"})
+    )
+    client = AzureDevOpsClient(base_url=_ORG, project="P", token="t")
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.attachment_bytes("https://dev.azure.com/acme/P/_apis/wit/attachments/abc")
+    await client.aclose()
+
+    assert not elsewhere.called
+
+
+@respx.mock
+async def test_attachment_bytes_rejects_oversized_content() -> None:
+    respx.get("https://dev.azure.com/acme/P/_apis/wit/attachments/abc").mock(
+        return_value=httpx.Response(200, content=b"0123456789", headers={"Content-Length": "10"})
+    )
+    client = AzureDevOpsClient(base_url=_ORG, project="P", token="t", max_download_bytes=4)
+
+    with pytest.raises(DocumentTooLargeError):
+        await client.attachment_bytes("https://dev.azure.com/acme/P/_apis/wit/attachments/abc")
+    await client.aclose()
+
+
+@respx.mock
+async def test_work_item_comments_skips_comments_without_text() -> None:
+    respx.get("https://dev.azure.com/acme/P/_apis/wit/workItems/42/comments").mock(
+        return_value=httpx.Response(200, json={"comments": [
+            {"text": "a"}, {"id": 2}, {"text": None}, {"text": ""}, {"text": "b"},
+        ]})
+    )
+    client = AzureDevOpsClient(base_url=_ORG, project="P", token="t")
+    comments = await client.work_item_comments(42)
+    await client.aclose()
+
+    assert comments == ["a", "b"]

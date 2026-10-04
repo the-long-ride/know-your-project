@@ -2,20 +2,32 @@ import asyncio
 import re
 from collections.abc import Iterable
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
+
+import httpx
 
 from know_your_project.domain.artifacts import SourceArtifact
 from know_your_project.domain.environments import Environment
 from know_your_project.domain.ids import ArtifactId, ProjectId, ReleaseId
-from know_your_project.extraction.converters import DocumentConverters
+from know_your_project.extraction.converters import DocumentConversionError, DocumentConverters
 from know_your_project.extraction.parsers.csproj import is_project_path
 from know_your_project.extraction.parsers.i18n_json import is_translation_json_path
 from know_your_project.extraction.parsers.razor import is_razor_path
 from know_your_project.extraction.parsers.resx import is_resx_path
 from know_your_project.extraction.parsers.source import SOURCE_SUFFIXES
 from know_your_project.infrastructure.logging import audit
-from know_your_project.ingestion.azure_devops.client import AzureDevOpsClient
-from know_your_project.ingestion.azure_devops.mapper import work_item_artifact
+from know_your_project.ingestion.azure_devops.client import (
+    AzureDevOpsClient,
+    DocumentTooLargeError,
+    ForeignAttachmentError,
+)
+from know_your_project.ingestion.azure_devops.mapper import (
+    AttachmentRef,
+    ConvertedAttachment,
+    attached_files,
+    embedded_attachments,
+    work_item_artifact,
+)
 from know_your_project.ingestion.checkpoints import SqliteCheckpointStore
 from know_your_project.ingestion.exclusions import DEFAULT_EXCLUDED_PATTERNS, is_excluded
 from know_your_project.ingestion.models import GitRef, PendingArtifact, blob_fingerprint
@@ -34,6 +46,10 @@ _WORK_ITEM_REPOSITORY = "__work_items__"
 # file that keeps failing (e.g. an answer the model always gets wrong) would
 # otherwise cost minutes of extraction on every reconciliation tick.
 _MAX_ATTEMPTS = 3
+# Attachments converted per work item. A work item can carry hundreds of files, and
+# each costs a download and possibly a model call, so the rest are left out (and
+# reported) rather than stalling the sync on one item.
+_MAX_ATTACHMENTS_PER_WORK_ITEM = 20
 ArtifactKind = Literal["source", "document", "html"]
 
 
@@ -219,11 +235,94 @@ class ReconciliationService:
             return None
         # Fetched only after the revision check: unchanged work items must not
         # cost an extra request on every reconciliation pass.
-        comments = await self._client.work_item_comments(work_item_id)
-        artifact = work_item_artifact(ProjectId(project), payload, comments=comments)
+        try:
+            comments = await self._client.work_item_comments(work_item_id)
+        except httpx.HTTPStatusError as exc:
+            # The comments endpoint is a preview API and may be refused or absent
+            # (403/404/5xx); a work item without comments is better than none. A
+            # network error is not caught: it says nothing about the endpoint, and
+            # the sync is retried.
+            audit(
+                "work_item_comments_unavailable",
+                work_item_id=work_item_id,
+                status=exc.response.status_code,
+            )
+            comments = []
+        images, attachments = await self._convert_work_item_attachments(
+            project, work_item_id, payload
+        )
+        artifact = work_item_artifact(
+            ProjectId(project), payload, comments=comments, images=images, attachments=attachments
+        )
         await self._pipeline.persist_project_artifact(ProjectId(project), artifact)
         await self._checkpoints.set(project, _WORK_ITEM_REPOSITORY, key, revision)
         return artifact
+
+    async def _convert_work_item_attachments(
+        self, project: str, work_item_id: int, payload: dict[str, Any]
+    ) -> tuple[list[ConvertedAttachment], list[ConvertedAttachment]]:
+        """(images, attachments) of a work item as text, for the formats we can convert.
+
+        A file that cannot be converted never fails the work item: it is listed with
+        a placeholder and retried on the next revision. Only a model-server outage
+        propagates, so the sync stops and a rerun resumes.
+        """
+        converters = self._converters
+        if converters is None:
+            return [], []
+        fields = payload["fields"]
+        embedded = [
+            *embedded_attachments(fields.get("System.Description") or ""),
+            *embedded_attachments(fields.get("Microsoft.VSTS.Common.AcceptanceCriteria") or ""),
+        ]
+        # The same attachment is often both pasted into the text and attached. It is
+        # converted once and listed once, as an image when it was embedded.
+        wanted: dict[str, tuple[AttachmentRef, bool]] = {}
+        for refs, is_image in ((embedded, True), (attached_files(payload), False)):
+            for ref in refs:
+                if converters.supports(ref.name) and ref.attachment_id not in wanted:
+                    wanted[ref.attachment_id] = (ref, is_image)
+        selected = list(wanted.values())
+        if len(selected) > _MAX_ATTACHMENTS_PER_WORK_ITEM:
+            audit(
+                "attachments_truncated",
+                work_item_id=work_item_id,
+                skipped=len(selected) - _MAX_ATTACHMENTS_PER_WORK_ITEM,
+            )
+            selected = selected[:_MAX_ATTACHMENTS_PER_WORK_ITEM]
+        images: list[ConvertedAttachment] = []
+        attachments: list[ConvertedAttachment] = []
+        for ref, is_image in selected:
+            converted = await self._convert_attachment(project, ref)
+            if converted is not None:
+                (images if is_image else attachments).append(converted)
+        return images, attachments
+
+    async def _convert_attachment(
+        self, project: str, ref: AttachmentRef
+    ) -> ConvertedAttachment | None:
+        converters = self._converters
+        assert converters is not None  # only reached with conversion enabled
+        cached = await self._checkpoints.get_converted_attachment(project, ref.attachment_id)
+        if cached is not None:
+            return ConvertedAttachment(ref.name, cached)
+        try:
+            data = await self._client.attachment_bytes(ref.url)
+            text = await converters.convert(data, ref.name)
+        except ForeignAttachmentError:
+            audit("attachment_skipped_foreign_host", attachment_id=ref.attachment_id)
+            return None
+        except (DocumentTooLargeError, DocumentConversionError, httpx.HTTPError) as exc:
+            audit(
+                "attachment_conversion_failed",
+                attachment_id=ref.attachment_id,
+                error_type=type(exc).__name__,
+            )
+            return ConvertedAttachment(ref.name, None)
+        # The text is already redacted by the converters, and only successes are
+        # cached, so a failed attachment is tried again.
+        await self._checkpoints.set_converted_attachment(project, ref.attachment_id, text)
+        return ConvertedAttachment(ref.name, text)
 
     async def delete_work_item(
         self, project: str, work_item_id: int, *, revision: str

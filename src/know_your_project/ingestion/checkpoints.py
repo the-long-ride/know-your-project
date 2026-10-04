@@ -44,6 +44,16 @@ class SqliteCheckpointStore:
                     "ALTER TABLE artifact_failures "
                     "ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1"
                 )
+            # Redacted converter output per work-item attachment. Attachments are
+            # immutable and conversion (a vision model, a PDF parse) is slow, so a
+            # new work-item revision must not convert them all again. Failed
+            # conversions are never stored: they are retried.
+            await db.execute("""
+              CREATE TABLE IF NOT EXISTS converted_attachments (
+                project TEXT NOT NULL, attachment_id TEXT NOT NULL, content TEXT NOT NULL,
+                PRIMARY KEY(project, attachment_id)
+              )
+            """)
             await db.commit()
 
     async def get(self, project: str, repository: str, ref: str) -> str | None:
@@ -153,6 +163,26 @@ class SqliteCheckpointStore:
             row = await cur.fetchone()
             await db.commit()
             return int(row[0]) if row else 1
+
+    async def get_converted_attachment(self, project: str, attachment_id: str) -> str | None:
+        async with aiosqlite.connect(self._path) as db:
+            cur = await db.execute(
+                "SELECT content FROM converted_attachments WHERE project=? AND attachment_id=?",
+                (project, attachment_id),
+            )
+            row = await cur.fetchone()
+            return str(row[0]) if row else None
+
+    async def set_converted_attachment(
+        self, project: str, attachment_id: str, content: str
+    ) -> None:
+        async with aiosqlite.connect(self._path) as db:
+            await db.execute(
+                "INSERT INTO converted_attachments VALUES(?,?,?) "
+                "ON CONFLICT(project,attachment_id) DO UPDATE SET content=excluded.content",
+                (project, attachment_id, content),
+            )
+            await db.commit()
 
     async def list_checkpoints(self, project: str) -> list[tuple[str, str, str]]:
         """(repository, ref, sha) for every synced ref of the project."""
