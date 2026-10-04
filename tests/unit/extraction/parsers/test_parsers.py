@@ -88,3 +88,36 @@ def test_document_parser_normalizes_blank_lines() -> None:
 def test_work_item_parser_preserves_semantic_text() -> None:
     parsed = WorkItemParser().parse(artifact("work_item", "work-item:1", "title: Retry"))
     assert parsed.semantic_text == "title: Retry"
+
+
+def test_long_document_is_audited_when_truncated(monkeypatch) -> None:
+    from know_your_project.extraction.parsers import document as document_module
+    from know_your_project.extraction.parsers import work_item as work_item_module
+
+    events: list[tuple[str, dict]] = []
+
+    def capture(event: str, **fields: object) -> None:
+        events.append((event, fields))
+
+    monkeypatch.setattr(document_module, "audit", capture)
+    monkeypatch.setattr(work_item_module, "audit", capture)
+
+    doc = artifact("document", "big.md", "x" * 30001)
+    parsed = DocumentParser().parse(doc)
+    item = artifact("work_item", "work-item:1", "y" * 30001)
+    WorkItemParser().parse(item)
+
+    assert len(parsed.semantic_text) == 30000
+    assert events == [
+        ("artifact_truncated", {"artifact_id": "big.md", "chars": 30001}),
+        ("artifact_truncated", {"artifact_id": "work-item:1", "chars": 30001}),
+    ]
+
+
+def test_content_within_limit_is_not_audited(monkeypatch) -> None:
+    from know_your_project.extraction.parsers import document as document_module
+
+    events: list[str] = []
+    monkeypatch.setattr(document_module, "audit", lambda event, **f: events.append(event))
+    DocumentParser().parse(artifact("document", "ok.md", "x" * 30000))
+    assert events == []

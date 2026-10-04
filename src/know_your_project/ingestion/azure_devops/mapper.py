@@ -1,8 +1,25 @@
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
 
+from bs4 import BeautifulSoup
+
 from know_your_project.domain.artifacts import SourceArtifact
 from know_your_project.domain.ids import ArtifactId, ProjectId
+from know_your_project.extraction.converters import redact
+
+_BLOCK_TAGS = (
+    "p", "div", "li", "ul", "ol", "tr", "table", "blockquote", "pre",
+    "h1", "h2", "h3", "h4", "h5", "h6",
+)
+_FAILED_PLACEHOLDER = "(attachment could not be converted)"
+
+
+@dataclass(frozen=True)
+class ConvertedAttachment:
+    name: str
+    text: str | None  # None = conversion failed, rendered as a placeholder
 
 
 def _changed_at(fields: dict[str, Any]) -> datetime:
@@ -18,15 +35,63 @@ def _changed_at(fields: dict[str, Any]) -> datetime:
     return datetime.now(UTC)
 
 
-def work_item_artifact(project_id: ProjectId, payload: dict[str, Any]) -> SourceArtifact:
+def html_to_text(html: str) -> str:
+    """Strip Azure DevOps rich-text HTML to plain text, keeping block and <br> breaks."""
+    soup = BeautifulSoup(html, "lxml")
+    # get_text("\n") would split inline markup such as <b>Retry</b> failed across
+    # lines, so line breaks are inserted explicitly only where HTML implies them.
+    for br in soup.find_all("br"):
+        br.replace_with("\n")
+    for tag in soup.find_all(_BLOCK_TAGS):
+        tag.insert_before("\n")
+        tag.insert_after("\n")
+    for cell in soup.find_all(("td", "th")):
+        cell.insert_after(" ")
+    lines = [" ".join(line.split()) for line in soup.get_text().splitlines()]
+    kept: list[str] = []
+    for line in lines:
+        if line or (kept and kept[-1]):
+            kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def _section(title: str, body: str) -> str | None:
+    return f"## {title}\n{body}" if body else None
+
+
+def _attachments_body(items: Sequence[ConvertedAttachment]) -> str:
+    return "\n".join(
+        f"### {item.name}\n{item.text if item.text is not None else _FAILED_PLACEHOLDER}"
+        for item in items
+    )
+
+
+def work_item_artifact(
+    project_id: ProjectId,
+    payload: dict[str, Any],
+    *,
+    comments: Sequence[str] = (),
+    images: Sequence[ConvertedAttachment] = (),
+    attachments: Sequence[ConvertedAttachment] = (),
+) -> SourceArtifact:
     f = cast(dict[str, Any], payload["fields"])
-    content = "\n".join([
-        f"type: {f.get('System.WorkItemType', '')}",
-        f"title: {f.get('System.Title', '')}",
-        f"state: {f.get('System.State', '')}",
-        f"description: {f.get('System.Description', '')}",
-        f"acceptance criteria: {f.get('Microsoft.VSTS.Common.AcceptanceCriteria', '')}",
+    header = "\n".join([
+        f"type: {f.get('System.WorkItemType') or ''}",
+        f"title: {f.get('System.Title') or ''}",
+        f"state: {f.get('System.State') or ''}",
     ])
+    comment_texts = [t for t in (html_to_text(c) for c in comments) if t]
+    sections = [
+        _section("Description", html_to_text(f.get("System.Description") or "")),
+        _section(
+            "Acceptance criteria",
+            html_to_text(f.get("Microsoft.VSTS.Common.AcceptanceCriteria") or ""),
+        ),
+        _section("Comments", "\n".join(f"- {t}" for t in comment_texts)),
+        _section("Images", _attachments_body(images)),
+        _section("Attachments", _attachments_body(attachments)),
+    ]
+    content = redact("\n\n".join([header, *(s for s in sections if s)]))
     return SourceArtifact(
         project_id=project_id,
         artifact_id=ArtifactId(f"work-item:{payload['id']}"),
