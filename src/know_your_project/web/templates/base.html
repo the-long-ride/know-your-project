@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>{% block title %}Admin{% endblock %} · Know Your Project</title>
+  <link rel="stylesheet" href="{{ path_for('static', path='app.css') }}">
+  <script src="{{ path_for('static', path='app.js') }}" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="{{ path_for('dashboard') if user else path_for('login') }}">Know Your Project</a>
+    {% if user %}
+    <nav aria-label="Main">
+      <a href="{{ path_for('dashboard') }}" {% if active == 'dashboard' %}aria-current="page"{% endif %}>Dashboard</a>
+      <a href="{{ path_for('settings') }}" {% if active == 'settings' %}aria-current="page"{% endif %}>Settings</a>
+      <a href="{{ path_for('failures') }}" {% if active == 'failures' %}aria-current="page"{% endif %}>Failures</a>
+      <a href="{{ path_for('query') }}" {% if active == 'query' %}aria-current="page"{% endif %}>Query</a>
+      <a href="{{ path_for('reset') }}" {% if active == 'reset' %}aria-current="page"{% endif %}>Reset</a>
+    </nav>
+    <form class="logout" method="post" action="{{ path_for('logout') }}">
+      <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
+      <span class="muted">{{ user }}</span>
+      <button type="submit" class="link">Log out</button>
+    </form>
+    {% endif %}
+  </header>
+  <main>
+    {% for level, message in flashes %}
+    <p class="flash flash-{{ level }}" role="status">{{ message }}</p>
+    {% endfor %}
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

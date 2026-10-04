@@ -3,10 +3,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from know_your_project.domain.artifacts import FactCandidate, Provenance
+from know_your_project.domain.environments import Environment
 from know_your_project.domain.ids import ArtifactId, ProjectId, ReleaseId
 from know_your_project.domain.queries import KnowledgeQuery
 from know_your_project.ingestion.checkpoints import SqliteCheckpointStore
-from know_your_project.ingestion.models import GitRef
+from know_your_project.ingestion.models import GitFile, GitRef
 from know_your_project.ingestion.reconciliation import ReconciliationService
 from know_your_project.knowledge.dto import KnowledgeResult, SafeProvenance
 from know_your_project.mcp.tools import KnowledgeTools
@@ -83,10 +84,14 @@ class FakeAzureClient:
     async def list_refs(self, repository: str) -> list[GitRef]:
         return [GitRef(name=name, object_id=sha) for name, sha in self.refs.items()]
 
+    async def get_ref(self, repository: str, name: str) -> GitRef | None:
+        sha = self.refs.get(name)
+        return GitRef(name=name, object_id=sha) if sha is not None else None
+
     async def changed_files(self, repository: str, base: str, target: str) -> list:
         return []
 
-    async def list_files(self, repository: str, version: str) -> list[str]:
+    async def list_files(self, repository: str, version: str) -> list[GitFile]:
         return []
 
 
@@ -122,7 +127,12 @@ class AppServices:
         await self.checkpoints.initialize()
         self.repository = MemoryKnowledgeRepository()
         self.engine = RevisionEngine()
-        self.revisions = ReleaseQueryService(self.repository, self.revision_store)
+        self.environments = (
+            Environment(name="PROD", ref="refs/heads/main", mode="release"),
+        )
+        self.revisions = ReleaseQueryService(
+            self.repository, self.revision_store, self.environments
+        )
         self.tools = KnowledgeTools(
             revisions=self.revisions,
             authorization=AuthorizationService(),
@@ -145,7 +155,9 @@ class AppServices:
         )
 
     async def index_release(self, version: str, facts: dict[str, str]) -> None:
-        previous_release = await self.revision_store.get_latest_release(self.project)
+        previous_release = await self.revision_store.get_latest_release(
+            self.project, "PROD"
+        )
         effective_at = datetime(2026, 9, 1, tzinfo=UTC) + timedelta(
             days=self._release_counter
         )
@@ -163,6 +175,11 @@ class AppServices:
         await self.revision_store.save_release(release)
         await self.revision_store.set_release_status(
             self.project, release.release_id, "indexing"
+        )
+        # Production ships every fixture release; in the real pipeline this is
+        # derived from the tag's commit being an ancestor of the PROD branch.
+        await self.revision_store.mark_release_environment(
+            self.project, release.release_id, "PROD"
         )
 
         grouped: dict[str, list[FactCandidate]] = defaultdict(list)

@@ -1,0 +1,14 @@
+# Local-development only. `docker compose up` loads this automatically and
+# publishes Neo4j's Bolt port to the host, so the app can be run directly
+# with `uv run kyp serve` against the Compose database.
+#
+# docker-compose.yml deliberately only `expose`s that port, keeping the
+# database private to the Compose network. Deployments must therefore select
+# the base file explicitly (`docker compose -f docker-compose.yml up`) so this
+# override is never applied outside development.
+services:
+  neo4j:
+    ports:
+      # Bound to the loopback interface only: reachable from this machine,
+      # never from the local network.
+      - "127.0.0.1:7687:7687"

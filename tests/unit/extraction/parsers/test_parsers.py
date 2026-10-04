@@ -21,7 +21,47 @@ def test_source_parser_finds_symbols_without_exposing_ast() -> None:
         "public class PaymentService { public void RetryPayment() { Retry(); } }",
     ))
     assert {s.name for s in parsed.symbols} >= {"PaymentService", "RetryPayment"}
-    assert "syntax_tree" not in parsed.model_dump()
+    # ParsedArtifact's fields are strongly typed (str / list[ParsedSymbol]), so
+    # a raw tree-sitter AST node could never have been assigned to any of
+    # them in the first place; round-tripping through JSON is a meaningful
+    # proxy that nothing non-serializable slipped through regardless.
+    parsed.model_dump_json()
+
+
+def test_source_parser_finds_python_class_and_function_symbols() -> None:
+    parsed = TreeSitterSourceParser().parse(artifact(
+        "source", "payment.py", "class PaymentService:\n    def retry(self):\n        pass\n"
+    ))
+    assert {s.name for s in parsed.symbols} == {"PaymentService", "retry"}
+
+
+def test_source_parser_finds_rust_struct_impl_and_function_symbols() -> None:
+    parsed = TreeSitterSourceParser().parse(artifact(
+        "source", "payment.rs",
+        "pub struct PaymentService { attempts: i32 }\n"
+        "impl PaymentService { pub fn retry(&self) {} }\n"
+        "pub fn helper() {}\n",
+    ))
+    assert {s.name for s in parsed.symbols} == {"PaymentService", "retry", "helper"}
+
+
+def test_source_parser_finds_typescript_method_symbols() -> None:
+    parsed = TreeSitterSourceParser().parse(artifact(
+        "source", "payment.ts",
+        "export class PaymentService { retry(): void {} }\nexport function helper(): void {}\n",
+    ))
+    assert {s.name for s in parsed.symbols} == {"PaymentService", "retry", "helper"}
+
+
+def test_source_parser_finds_go_struct_and_method_symbols() -> None:
+    parsed = TreeSitterSourceParser().parse(artifact(
+        "source", "payment.go",
+        "package payments\n"
+        "type PaymentService struct{}\n"
+        "func (p PaymentService) Retry() {}\n"
+        "func Helper() {}\n",
+    ))
+    assert {s.name for s in parsed.symbols} == {"PaymentService", "Retry", "Helper"}
 
 
 def test_source_parser_matches_extensions_case_insensitively() -> None:

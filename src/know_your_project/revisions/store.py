@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 
 import aiosqlite
 
@@ -14,6 +14,11 @@ class SqliteRevisionStore:
 
     async def initialize(self) -> None:
         async with aiosqlite.connect(self._path) as db:
+            # WAL lets the reconciliation loop's writes and MCP query reads
+            # proceed concurrently instead of blocking each other under the
+            # default rollback journal; this is a one-time, persistent,
+            # file-level setting.
+            await db.execute("PRAGMA journal_mode=WAL")
             await db.executescript("""
             CREATE TABLE IF NOT EXISTS releases (
               project TEXT NOT NULL, release_id TEXT NOT NULL, tag TEXT NOT NULL,
@@ -26,16 +31,31 @@ class SqliteRevisionStore:
             CREATE TABLE IF NOT EXISTS release_snapshots (
               project TEXT NOT NULL, release_id TEXT NOT NULL, edge_uuid TEXT NOT NULL,
               fact_json TEXT NOT NULL, PRIMARY KEY(project, release_id, edge_uuid));
+            -- Which environments a release has reached. A release tag's commit
+            -- can be contained in several branches at once (main and develop
+            -- both), so this is deliberately many-to-many rather than a column
+            -- on releases.
+            CREATE TABLE IF NOT EXISTS release_environments (
+              project TEXT NOT NULL, release_id TEXT NOT NULL, environment TEXT NOT NULL,
+              PRIMARY KEY(project, release_id, environment));
+            CREATE INDEX IF NOT EXISTS idx_releases_latest_ready
+              ON releases(project, status, effective_at DESC);
             """)
             await db.commit()
 
     async def save_release(self, release: Release) -> None:
+        # Normalizing to UTC before serializing keeps every stored
+        # effective_at in the same fixed-width, same-offset ISO-8601 form,
+        # which is what makes plain TEXT lexicographic ordering below agree
+        # with actual chronological order. Mixed offsets (e.g. +02:00 vs
+        # +00:00) would otherwise sort incorrectly.
+        effective_at_utc = release.effective_at.astimezone(UTC)
         async with aiosqlite.connect(self._path) as db:
             await db.execute(
                 "INSERT OR REPLACE INTO releases VALUES(?,?,?,?,?,?,COALESCE((SELECT status FROM releases WHERE project=? AND release_id=?),'pending'))",
                 (
                     str(release.project_id), str(release.release_id), release.tag,
-                    release.commit_sha, release.effective_at.isoformat(),
+                    release.commit_sha, effective_at_utc.isoformat(),
                     str(release.predecessor) if release.predecessor else None,
                     str(release.project_id), str(release.release_id),
                 ),
@@ -43,9 +63,13 @@ class SqliteRevisionStore:
             await db.commit()
 
     async def get_release(self, project: ProjectId, release_id: ReleaseId) -> Release | None:
+        # Status-filtered like get_latest_release: an explicitly named
+        # release that is still "indexing"/"pending"/"failed" must not be
+        # served as if it were authoritative (spec section 13.3).
         async with aiosqlite.connect(self._path) as db:
             cur = await db.execute(
-                "SELECT tag,commit_sha,effective_at,predecessor FROM releases WHERE project=? AND release_id=?",
+                "SELECT tag,commit_sha,effective_at,predecessor FROM releases "
+                "WHERE project=? AND release_id=? AND status='ready'",
                 (str(project), str(release_id)),
             )
             row = await cur.fetchone()
@@ -60,12 +84,48 @@ class SqliteRevisionStore:
             predecessor=ReleaseId(row[3]) if row[3] else None,
         )
 
-    async def get_latest_release(self, project: ProjectId) -> Release | None:
+    async def mark_release_environment(
+        self, project: ProjectId, release_id: ReleaseId, environment: str
+    ) -> None:
+        async with aiosqlite.connect(self._path) as db:
+            await db.execute(
+                "INSERT OR IGNORE INTO release_environments VALUES(?,?,?)",
+                (str(project), str(release_id), environment),
+            )
+            await db.commit()
+
+    async def get_latest_release(
+        self,
+        project: ProjectId,
+        environment: str | None = None,
+        *,
+        include_partial: bool = False,
+    ) -> Release | None:
+        # An environment restricts this to releases that have actually reached
+        # it. Without that, PROD would answer with a tag that only exists on a
+        # development branch, purely because it is the newest one overall.
+        # "partial": the release's pass completed but some files failed. It
+        # is still the right diff base for the next release (include_partial)
+        # even though queries only answer from fully ready ones.
+        statuses = "('ready','partial')" if include_partial else "('ready')"
+        where = f"project=? AND status IN {statuses}"
+        params: list[str] = [str(project)]
+        if environment is not None:
+            where += (
+                " AND release_id IN (SELECT release_id FROM release_environments"
+                " WHERE project=? AND environment=?)"
+            )
+            params += [str(project), environment]
         async with aiosqlite.connect(self._path) as db:
             cur = await db.execute(
                 "SELECT release_id,tag,commit_sha,effective_at,predecessor FROM releases "
-                "WHERE project=? AND status='ready' ORDER BY effective_at DESC LIMIT 1",
-                (str(project),),
+                f"WHERE {where} "
+                # release_id is a deterministic (if semantically arbitrary)
+                # tie-breaker: without one, two releases sharing an
+                # effective_at (e.g. two tags on the same commit) make
+                # "latest" nondeterministic across otherwise-identical calls.
+                "ORDER BY effective_at DESC, release_id DESC LIMIT 1",
+                tuple(params),
             )
             row = await cur.fetchone()
         if row is None:
@@ -145,7 +205,7 @@ class SqliteRevisionStore:
     async def set_release_status(
         self, project: ProjectId, release_id: ReleaseId, status: str
     ) -> None:
-        if status not in {"pending", "indexing", "ready", "failed"}:
+        if status not in {"pending", "indexing", "ready", "partial", "failed"}:
             raise ValueError(status)
         async with aiosqlite.connect(self._path) as db:
             await db.execute(
@@ -153,3 +213,30 @@ class SqliteRevisionStore:
                 (status, str(project), str(release_id)),
             )
             await db.commit()
+
+    async def list_releases(self, project: ProjectId) -> list[dict[str, object]]:
+        """Every release with its status and environments, newest first; for
+        the status views, not for answering queries."""
+        async with aiosqlite.connect(self._path) as db:
+            cur = await db.execute(
+                "SELECT r.release_id, r.tag, r.commit_sha, r.effective_at, r.predecessor, "
+                "r.status, group_concat(e.environment) FROM releases r "
+                "LEFT JOIN release_environments e "
+                "ON e.project = r.project AND e.release_id = r.release_id "
+                "WHERE r.project=? GROUP BY r.release_id ORDER BY r.effective_at DESC",
+                (str(project),),
+            )
+            rows = await cur.fetchall()
+        return [
+            {
+                "release_id": release_id,
+                "tag": tag,
+                "commit_sha": commit_sha,
+                "effective_at": effective_at,
+                "predecessor": predecessor,
+                "status": status,
+                "environments": sorted(environments.split(",")) if environments else [],
+            }
+            for release_id, tag, commit_sha, effective_at, predecessor, status, environments
+            in rows
+        ]

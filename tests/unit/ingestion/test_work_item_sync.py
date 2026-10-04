@@ -88,7 +88,9 @@ def test_work_item_event_uses_resource_id() -> None:
 
 async def test_work_item_hook_routes_update_and_delete() -> None:
     reconciliation = AsyncMock()
-    handler = AzureDevOpsWebhookHandler(project="payments", reconciliation=reconciliation)
+    handler = AzureDevOpsWebhookHandler(
+        project="payments", reconciliation=reconciliation, allowed_repositories=frozenset()
+    )
     await handler.handle_work_item(parse_work_item_event(
         {"eventType": "workitem.updated", "resource": {"id": 42, "rev": 7}}
     ))

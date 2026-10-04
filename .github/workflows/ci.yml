@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     branches:
-      - feat/initial-implementation
+      - main
   pull_request:
 
 jobs:
@@ -49,5 +49,8 @@ jobs:
         run: uv run mypy src
       - name: Validate Compose
         run: |
-          cp .env.example .env
+          cp env.example .env
           docker compose config
+        env:
+          KYP_ADMIN_PASSWORD: ci-only-admin-password
+          NEO4J_PASSWORD: ci-only-password

@@ -1,3 +1,6 @@
+from datetime import datetime
+
+from know_your_project.domain.environments import Environment, branch_scope
 from know_your_project.domain.ids import ProjectId, ReleaseId, WorkItemId
 from know_your_project.domain.queries import (
     KnowledgeQuery,
@@ -56,24 +59,56 @@ def _merge_results(
 
 class ReleaseQueryService:
     def __init__(
-        self, repository: KnowledgeRepository, revision_store: SqliteRevisionStore
+        self,
+        repository: KnowledgeRepository,
+        revision_store: SqliteRevisionStore,
+        environments: tuple[Environment, ...],
     ) -> None:
+        if not environments:
+            raise ValueError("at least one environment must be configured")
         self._repository = repository
         self._store = revision_store
+        self._environments = environments
 
-    async def search(self, query: ReleaseKnowledgeQuery) -> list[KnowledgeResult]:
+    def _environment(self, name: str | None) -> Environment:
+        if name is None:
+            return self._environments[0]
+        for environment in self._environments:
+            if environment.name == name:
+                return environment
+        configured = ", ".join(e.name for e in self._environments)
+        raise KeyError(f"unknown environment {name!r}; configured: {configured}")
+
+    async def _resolve_scope(
+        self, query: ReleaseKnowledgeQuery
+    ) -> tuple[str, datetime | None]:
+        environment = self._environment(query.environment)
+        if environment.mode == "head":
+            if query.release_id is not None:
+                raise ValueError(
+                    f"environment {environment.name!r} tracks the tip of "
+                    f"{environment.ref} and has no releases to anchor to"
+                )
+            # The branch tip is by definition current, so there is no as_of.
+            return branch_scope(environment.ref), None
+
         if query.release_id is not None:
             release = await self._store.get_release(query.project_id, query.release_id)
             if release is None:
                 raise KeyError(f"unknown release: {query.release_id}")
         else:
-            release = await self._store.get_latest_release(query.project_id)
-        as_of = release.effective_at if release is not None else None
+            release = await self._store.get_latest_release(
+                query.project_id, environment.name
+            )
+        return "release", (release.effective_at if release is not None else None)
+
+    async def search(self, query: ReleaseKnowledgeQuery) -> list[KnowledgeResult]:
+        scope, as_of = await self._resolve_scope(query)
         release_results = await self._repository.search(KnowledgeQuery(
             project_id=query.project_id,
             text=query.text,
             as_of=as_of,
-            scope="release",
+            scope=scope,
             limit=query.limit,
         ))
         project_results = await self._repository.search(KnowledgeQuery(
@@ -108,6 +143,13 @@ class ReleaseQueryService:
         return {"release": str(release_id), **result}
 
     async def compare(self, query: ReleaseComparisonQuery) -> dict[str, object]:
+        # A release that doesn't exist (or was never a snapshot target for
+        # another reason) must be rejected, not silently treated as an
+        # empty-facts release that reports "no changes" against a real one.
+        if await self._store.get_release(query.project_id, query.from_release) is None:
+            raise KeyError(f"unknown release: {query.from_release}")
+        if await self._store.get_release(query.project_id, query.to_release) is None:
+            raise KeyError(f"unknown release: {query.to_release}")
         before = await self._store.get_release_snapshot(
             query.project_id, query.from_release
         )
@@ -151,10 +193,12 @@ class ReleaseQueryService:
         project: ProjectId,
         work_item_id: WorkItemId,
         release_id: ReleaseId | None,
+        environment: str | None = None,
     ) -> list[KnowledgeResult]:
         return await self.search(ReleaseKnowledgeQuery(
             project_id=project,
             text=f"work-item:{int(work_item_id)} PBI-{int(work_item_id)}",
             release_id=release_id,
+            environment=environment,
             limit=50,
         ))

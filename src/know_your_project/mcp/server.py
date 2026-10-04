@@ -8,8 +8,13 @@ from pydantic import AnyHttpUrl
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from know_your_project.infrastructure.logging import audit
+from know_your_project.ingestion.pipeline import PartialReleaseSyncError
 from know_your_project.ingestion.webhooks import (
     AzureDevOpsWebhookHandler,
+    PushEvent,
+    UnknownRepositoryError,
+    WorkItemEvent,
     parse_push_event,
     parse_work_item_event,
     verify_webhook_secret,
@@ -64,7 +69,10 @@ def create_mcp(
     async def health(_: Request) -> JSONResponse:
         return JSONResponse({"status": "healthy", "service": "know-your-project"})
 
-    if webhook_secret is not None and webhook_handler is not None:
+    # `webhook_secret` must be non-empty, not merely non-None: an empty string
+    # would make hmac.compare_digest("", "") succeed for any caller who omits
+    # the header entirely, opening the route with no authentication at all.
+    if webhook_secret and webhook_handler is not None:
 
         @mcp.custom_route(  # type: ignore[untyped-decorator]
             "/hooks/azure-devops", methods=["POST"]
@@ -77,24 +85,58 @@ def create_mcp(
             except PermissionError:
                 return JSONResponse({"accepted": False, "error": "unauthorized"}, status_code=401)
 
+            push_event: PushEvent | None = None
+            work_item_event: WorkItemEvent | None = None
             try:
                 payload = await request.json()
                 if not isinstance(payload, dict):
                     raise TypeError("payload must be an object")
                 event_type = str(payload.get("eventType", "")).casefold()
                 if event_type == "git.push":
-                    await webhook_handler.handle_push(parse_push_event(payload))
+                    push_event = parse_push_event(payload)
                 elif event_type.startswith("workitem."):
-                    await webhook_handler.handle_work_item(parse_work_item_event(payload))
+                    work_item_event = parse_work_item_event(payload)
                 else:
                     return JSONResponse(
                         {"accepted": False, "error": "unsupported Azure DevOps event"},
                         status_code=400,
                     )
             except (KeyError, TypeError, ValueError):
+                # Only payload parsing is expected to fail on caller input.
+                # A 400 tells Azure DevOps not to retry, so nothing past this
+                # point may be folded into this except block.
                 return JSONResponse(
                     {"accepted": False, "error": "malformed Azure DevOps event"},
                     status_code=400,
+                )
+
+            try:
+                if push_event is not None:
+                    await webhook_handler.handle_push(push_event)
+                elif work_item_event is not None:
+                    await webhook_handler.handle_work_item(work_item_event)
+            except UnknownRepositoryError:
+                return JSONResponse(
+                    {"accepted": False, "error": "unknown repository"}, status_code=400
+                )
+            except PartialReleaseSyncError as exc:
+                # The checkpoint was already advanced and every artifact that
+                # could be processed already was; retrying this exact
+                # delivery would be a no-op against that checkpoint, so this
+                # is not a "please retry" signal like the generic case below.
+                audit("webhook_release_partially_failed", error_type=type(exc).__name__)
+                return JSONResponse(
+                    {"accepted": True, "warning": "release partially failed"},
+                    status_code=202,
+                )
+            except Exception as exc:  # noqa: BLE001 - ingestion boundary, must not crash the route
+                # An internal ingestion failure (Azure DevOps outage, malformed
+                # LLM reply, transient graph write error) is not a permanent
+                # rejection of this event. Returning 400 here would tell Azure
+                # DevOps to drop the delivery for good; 500 lets it retry.
+                audit("webhook_ingestion_failed", error_type=type(exc).__name__)
+                return JSONResponse(
+                    {"accepted": False, "error": "internal error"}, status_code=500
                 )
             return JSONResponse({"accepted": True}, status_code=202)
 

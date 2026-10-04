@@ -12,10 +12,29 @@ _LANGUAGE: dict[str, SourceLanguage] = {
     ".cs": "csharp", ".py": "python", ".ts": "typescript", ".tsx": "tsx",
     ".js": "javascript", ".java": "java", ".go": "go", ".rs": "rust",
 }
+# The extensions this parser claims to support (extraction/service.py raises
+# UnsupportedArtifactError for anything outside this set, rather than
+# silently reporting zero facts) must stay in lockstep with `_LANGUAGE`. This
+# is the single canonical source-extension list; other modules that need it
+# (e.g. ingestion/reconciliation.py) import SOURCE_SUFFIXES from here instead
+# of maintaining their own copy.
+SOURCE_SUFFIXES: tuple[str, ...] = tuple(_LANGUAGE)
+# Each node type name is specific to one tree-sitter grammar, so entries for
+# different languages never collide despite sharing this one dict. Verified
+# against the installed tree-sitter-language-pack grammars for every
+# extension in _LANGUAGE — a fixture per language exists in test_parsers.py.
 _SYMBOL_TYPES = {
-    "class_declaration": "class", "interface_declaration": "interface",
-    "method_declaration": "method", "function_definition": "function",
-    "function_declaration": "function",
+    "class_declaration": "class",  # csharp, java, typescript, tsx, javascript
+    "interface_declaration": "interface",  # csharp, java, typescript, tsx
+    "method_declaration": "method",  # csharp, java, go
+    "function_definition": "function",  # python (both module functions and methods)
+    "function_declaration": "function",  # typescript, tsx, javascript, go
+    "class_definition": "class",  # python
+    "method_definition": "method",  # typescript, tsx, javascript
+    "struct_item": "struct",  # rust
+    "trait_item": "trait",  # rust
+    "function_item": "function",  # rust
+    "type_spec": "type",  # go (covers both struct and interface declarations)
 }
 
 

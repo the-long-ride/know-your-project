@@ -1,8 +1,19 @@
 FROM python:3.12-slim
 
 WORKDIR /app
-COPY . .
-RUN pip install --no-cache-dir uv && uv sync --no-dev
+RUN pip install --no-cache-dir uv \
+    && useradd --create-home --uid 1000 appuser
+
+COPY --chown=appuser:appuser . .
+RUN uv sync --no-dev --frozen \
+    && mkdir -p /app/data && chown appuser:appuser /app/data
+
+USER appuser
 
 EXPOSE 8000
-CMD ["uv", "run", "python", "-m", "know_your_project.app"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["uv", "run", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+
+# Settings live in /app/data/state.db (edit them at http://localhost:8000/ui);
+# only KYP_ADMIN_USERNAME / KYP_ADMIN_PASSWORD come from the environment.
+CMD ["uv", "run", "kyp", "--data-dir", "/app/data", "serve", "--host", "0.0.0.0"]

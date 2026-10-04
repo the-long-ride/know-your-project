@@ -2,6 +2,7 @@ import re
 
 from know_your_project.domain.artifacts import FactCandidate, SourceArtifact
 from know_your_project.extraction.llm import LocalKnowledgeExtractor
+from know_your_project.extraction.models import DeterministicFacts
 from know_your_project.extraction.parsers.base import ArtifactParser
 
 _CODE_MARKERS = ("{", "}", ";", "(", ")", "=>")
@@ -61,6 +62,17 @@ def _is_safe_fact(fact: FactCandidate, artifact: SourceArtifact) -> bool:
     return not any(_echoes_raw_content(value, artifact) for value in exposed_fields)
 
 
+class UnsupportedArtifactError(Exception):
+    """No registered parser handles this artifact's kind/path.
+
+    This is distinct from an extraction that genuinely produced zero facts:
+    an empty list is a legitimate signal that lets the revision engine
+    invalidate previously known facts for the artifact, while "we don't
+    know how to parse this" carries no information about whether the
+    artifact's content changed and must never be treated as if it did.
+    """
+
+
 class ExtractionService:
     def __init__(self, parsers: list[ArtifactParser], extractor: LocalKnowledgeExtractor) -> None:
         self._parsers = parsers
@@ -71,6 +83,17 @@ class ExtractionService:
             return []
         parser = next((p for p in self._parsers if p.supports(artifact)), None)
         if parser is None:
-            return []
-        facts = await self._extractor.extract(parser.parse(artifact))
+            raise UnsupportedArtifactError(
+                f"no parser registered for artifact kind={artifact.kind!r} "
+                f"path={artifact.path!r}"
+            )
+        parsed = parser.parse(artifact)
+        if isinstance(parsed, DeterministicFacts):
+            # Read from the file's structure by our own code, not generated:
+            # the echo filter below guards against an LLM reproducing source
+            # it was shown, and would wrongly reject e.g. every translation
+            # text (which by definition appears verbatim in the file).
+            # Deterministic parsers are responsible for never emitting paths.
+            return parsed.facts
+        facts = await self._extractor.extract(parsed)
         return [fact for fact in facts if _is_safe_fact(fact, artifact)]

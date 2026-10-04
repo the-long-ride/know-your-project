@@ -29,30 +29,60 @@ class KnowledgeTools:
         return project_id
 
     async def search_project_knowledge(
-        self, query: str, project: str, release: str | None = None
+        self,
+        query: str,
+        project: str,
+        release: str | None = None,
+        environment: str | None = None,
     ) -> list[ToolResult]:
+        """Search project knowledge as of a deployment environment.
+
+        `environment` names a configured environment (e.g. PROD, STAGING,
+        DEV); omitting it answers about the default one, conventionally
+        production. `release` pins a release-tracking environment to a
+        specific release instead of its current one.
+        """
         project_id = self._authorize(project)
         results = await self._revisions.search(ReleaseKnowledgeQuery(
             project_id=project_id,
             text=query,
             release_id=ReleaseId(release) if release else None,
+            environment=environment,
         ))
         return [project_result(r) for r in results]
 
     async def get_feature(
-        self, name: str, project: str, release: str | None = None
+        self,
+        name: str,
+        project: str,
+        release: str | None = None,
+        environment: str | None = None,
     ) -> list[ToolResult]:
-        return await self.search_project_knowledge(f"feature {name}", project, release)
+        return await self.search_project_knowledge(
+            f"feature {name}", project, release, environment
+        )
 
     async def get_component(
-        self, name: str, project: str, release: str | None = None
+        self,
+        name: str,
+        project: str,
+        release: str | None = None,
+        environment: str | None = None,
     ) -> list[ToolResult]:
-        return await self.search_project_knowledge(f"component {name}", project, release)
+        return await self.search_project_knowledge(
+            f"component {name}", project, release, environment
+        )
 
     async def get_screen_spec(
-        self, screen: str, project: str, release: str | None = None
+        self,
+        screen: str,
+        project: str,
+        release: str | None = None,
+        environment: str | None = None,
     ) -> list[ToolResult]:
-        return await self.search_project_knowledge(f"screen {screen}", project, release)
+        return await self.search_project_knowledge(
+            f"screen {screen}", project, release, environment
+        )
 
     async def get_release_changes(self, release: str, project: str) -> dict[str, object]:
         project_id = self._authorize(project)
@@ -74,12 +104,17 @@ class KnowledgeTools:
         ))
 
     async def trace_work_item(
-        self, work_item_id: int, project: str, release: str | None = None
+        self,
+        work_item_id: int,
+        project: str,
+        release: str | None = None,
+        environment: str | None = None,
     ) -> list[ToolResult]:
         project_id = self._authorize(project)
         results = await self._revisions.trace_work_item(
             project_id,
             WorkItemId(work_item_id),
             ReleaseId(release) if release else None,
+            environment,
         )
         return [project_result(r) for r in results]

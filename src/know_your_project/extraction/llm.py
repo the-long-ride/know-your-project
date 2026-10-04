@@ -1,9 +1,12 @@
+import asyncio
 import json
+from typing import Any
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from know_your_project.domain.artifacts import FactCandidate
+from know_your_project.infrastructure.logging import audit
 
 from .models import ParsedArtifact
 
@@ -17,15 +20,91 @@ class _Fact(BaseModel):
 
 
 class _Payload(BaseModel):
-    facts: list[_Fact]
+    # Validated one fact at a time in extract(): validating the list as a
+    # whole let one malformed fact discard every valid one from the answer.
+    facts: list[Any]
+
+
+def _as_text(value: Any) -> Any:
+    """Keep simple non-string values the model emits instead of dropping the
+    fact, e.g. ["en", "no"] -> "en, no". Anything else is left as-is for
+    validation to reject."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int | float):
+        return str(value)
+    if (
+        isinstance(value, list)
+        and value
+        and all(isinstance(v, str | int | float) and not isinstance(v, bool) for v in value)
+    ):
+        return ", ".join(str(v) for v in value)
+    return value
+
+
+# Failures meaning the server itself is gone (not running, restarting, or
+# dropped the connection), as opposed to a slow or bad answer for one artifact.
+_UNREACHABLE = (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError)
+
+
+class ModelServerUnavailableError(RuntimeError):
+    """The model server is unreachable, or doesn't serve the configured model.
+
+    Not a per-artifact failure: every remaining artifact would fail the same
+    way, so the sync must stop instead of recording them all as failed and
+    advancing its checkpoint past them.
+    """
 
 
 class LocalKnowledgeExtractor:
-    def __init__(self, *, base_url: str, api_key: str, model: str) -> None:
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        timeout_seconds: float = 300,
+        max_retries: int = 5,
+        retry_delay_seconds: float = 5,
+    ) -> None:
         self._url = base_url.rstrip("/") + "/chat/completions"
         self._key = api_key
         self._model = model
-        self._client = httpx.AsyncClient(timeout=90)
+        self._max_retries = max_retries
+        self._retry_delay = retry_delay_seconds
+        self._client = httpx.AsyncClient(timeout=timeout_seconds)
+
+    async def _post(self, body: dict[str, Any]) -> httpx.Response:
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = await self._client.post(
+                    self._url, headers={"Authorization": f"Bearer {self._key}"}, json=body
+                )
+            except _UNREACHABLE as exc:
+                if attempt == self._max_retries:
+                    raise ModelServerUnavailableError(
+                        f"model server at {self._url} unreachable after "
+                        f"{self._max_retries} retries"
+                    ) from exc
+                audit(
+                    "model_server_retry",
+                    attempt=attempt + 1,
+                    max_retries=self._max_retries,
+                    error_type=type(exc).__name__,
+                )
+                # Exponential backoff: long enough in total to ride out a
+                # model server restart, short enough to stop promptly.
+                await asyncio.sleep(self._retry_delay * 2**attempt)
+                continue
+            if response.status_code == 404:
+                # Ollama's answer for a model that isn't pulled, and what a
+                # malformed base URL produces: retrying cannot fix either.
+                raise ModelServerUnavailableError(
+                    f"model {self._model!r} not served at {self._url} (404)"
+                )
+            response.raise_for_status()
+            return response
+        raise AssertionError("unreachable")
 
     async def extract(self, parsed: ParsedArtifact) -> list[FactCandidate]:
         instruction = (
@@ -36,23 +115,33 @@ class LocalKnowledgeExtractor:
             "object_ref,confidence. Values describe behavior, responsibility, requirement, "
             "dependency, screen semantics, or business rules."
         )
-        response = await self._client.post(
-            self._url,
-            headers={"Authorization": f"Bearer {self._key}"},
-            json={
-                "model": self._model,
-                "temperature": 0,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": instruction},
-                    {"role": "user", "content": f"{parsed.title}\n{parsed.semantic_text}"},
-                ],
-            },
-        )
-        response.raise_for_status()
+        response = await self._post({
+            "model": self._model,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": instruction},
+                {"role": "user", "content": f"{parsed.title}\n{parsed.semantic_text}"},
+            ],
+        })
         payload = _Payload.model_validate(
             json.loads(response.json()["choices"][0]["message"]["content"])
         )
+        facts: list[_Fact] = []
+        for raw in payload.facts:
+            if isinstance(raw, dict) and "value" in raw:
+                raw = {**raw, "value": _as_text(raw["value"])}
+            try:
+                facts.append(_Fact.model_validate(raw))
+            except ValidationError:
+                continue
+        if len(facts) < len(payload.facts):
+            audit(
+                "extraction_facts_dropped",
+                title=parsed.title,
+                kept=len(facts),
+                dropped=len(payload.facts) - len(facts),
+            )
         return [
             FactCandidate(
                 subject=f.subject,
@@ -62,7 +151,7 @@ class LocalKnowledgeExtractor:
                 confidence=f.confidence,
                 provenance=parsed.provenance,
             )
-            for f in payload.facts
+            for f in facts
         ]
 
     async def aclose(self) -> None:

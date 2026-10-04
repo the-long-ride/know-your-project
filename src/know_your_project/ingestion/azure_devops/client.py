@@ -3,8 +3,9 @@ from typing import Any, cast
 
 import httpx
 
-from know_your_project.ingestion.models import ChangedFile, GitRef
+from know_your_project.ingestion.models import ChangedFile, GitFile, GitRef
 
+_DIFF_PAGE_SIZE = 1000
 
 class AzureDevOpsClient:
     def __init__(self, *, base_url: str, project: str, token: str) -> None:
@@ -32,19 +33,62 @@ class AzureDevOpsClient:
         response.raise_for_status()
         return cast(dict[str, Any], response.json())
 
-    async def list_refs(self, repository: str) -> list[GitRef]:
-        body = await self._get_json(f"git/repositories/{repository}/refs")
-        return [GitRef(name=x["name"], object_id=x["objectId"]) for x in body["value"]]
-
-    async def changed_files(self, repository: str, base: str, target: str) -> list[ChangedFile]:
+    async def _refs(self, repository: str, params: dict[str, str]) -> list[GitRef]:
+        # For an annotated tag, objectId is the tag object itself, not a
+        # commit, so passing it to the commits API 404s. With peelTags the
+        # commit it points at is returned as peeledObjectId; lightweight tags
+        # and branches have no peeledObjectId and objectId is already a commit.
         body = await self._get_json(
-            f"git/repositories/{repository}/diffs/commits",
-            {"baseVersion": base, "targetVersion": target},
+            f"git/repositories/{repository}/refs", {"peelTags": "true", **params}
         )
         return [
-            ChangedFile(path=x["item"]["path"], change_type=x["changeType"])
-            for x in body.get("changes", [])
+            GitRef(name=x["name"], object_id=x.get("peeledObjectId") or x["objectId"])
+            for x in body["value"]
         ]
+
+    async def list_refs(self, repository: str) -> list[GitRef]:
+        return await self._refs(repository, {})
+
+    async def get_ref(self, repository: str, name: str) -> GitRef | None:
+        # `filter` is a prefix match ("tags/1.0" also returns "tags/1.00"),
+        # so the exact ref still has to be picked out of the result.
+        refs = await self._refs(repository, {"filter": name.removeprefix("refs/")})
+        return next((ref for ref in refs if ref.name == name), None)
+
+    async def changed_files(self, repository: str, base: str, target: str) -> list[ChangedFile]:
+        # The endpoint returns only 100 changes per call unless paged, and
+        # says nothing about the cut: a large diff would silently lose files.
+        changes: list[ChangedFile] = []
+        seen = 0  # raw entries, folders included: the $skip offset
+        while True:
+            body = await self._get_json(
+                f"git/repositories/{repository}/diffs/commits",
+                {
+                    "baseVersion": base,
+                    "targetVersion": target,
+                    # Same trap as file_text: without these, Azure DevOps
+                    # reads the shas as branch names and 404s.
+                    "baseVersionType": "commit",
+                    "targetVersionType": "commit",
+                    "$top": str(_DIFF_PAGE_SIZE),
+                    "$skip": str(seen),
+                },
+            )
+            page = body.get("changes", [])
+            seen += len(page)
+            changes.extend(
+                ChangedFile(
+                    path=x["item"]["path"],
+                    change_type=x["changeType"],
+                    object_id=x["item"].get("objectId"),
+                )
+                for x in page
+                # Diffs list every touched folder too (85 of 159 entries
+                # between two Bravo tags); like list_files, keep files only.
+                if not x["item"].get("isFolder", False)
+            )
+            if len(page) < _DIFF_PAGE_SIZE:
+                return changes
 
     async def file_text(self, repository: str, path: str, version: str) -> str:
         response = await self._client.get(
@@ -52,14 +96,22 @@ class AzureDevOpsClient:
             params={
                 "path": path,
                 "versionDescriptor.version": version,
+                # Without an explicit versionType, Azure DevOps interprets
+                # `version` as a branch name, so a commit sha here silently
+                # resolves against the wrong ref (or 404s).
+                "versionDescriptor.versionType": "commit",
                 "includeContent": "true",
+                # Without $format=text, this endpoint returns the GitItem
+                # JSON envelope (objectId, content, ...), not the raw file
+                # body, so callers would persist that envelope as "content".
+                "$format": "text",
                 "api-version": "7.1",
             },
         )
         response.raise_for_status()
         return response.text
 
-    async def list_files(self, repository: str, version: str) -> list[str]:
+    async def list_files(self, repository: str, version: str) -> list[GitFile]:
         body = await self._get_json(
             f"git/repositories/{repository}/items",
             {
@@ -71,13 +123,28 @@ class AzureDevOpsClient:
             },
         )
         return [
-            str(item["path"])
+            GitFile(path=str(item["path"]), object_id=item.get("objectId"))
             for item in body.get("value", [])
             if not item.get("isFolder", False)
         ]
 
     async def get_commit(self, repository: str, commit_sha: str) -> dict[str, Any]:
         return await self._get_json(f"git/repositories/{repository}/commits/{commit_sha}")
+
+    async def is_ancestor(self, repository: str, commit_sha: str, of_commit_sha: str) -> bool:
+        """Whether commit_sha is contained in of_commit_sha's history.
+
+        Used to decide which environments a release tag has reached: the tag's
+        commit being an ancestor of a branch head means that branch contains
+        the release. A commit is its own merge base with a descendant, so the
+        test is `mergebase(tag, branch_head) == tag`.
+        """
+        body = await self._get_json(
+            f"git/repositories/{repository}/commits/{commit_sha}/mergebases",
+            {"otherCommitId": of_commit_sha},
+        )
+        bases = {str(item["commitId"]).casefold() for item in body.get("value", [])}
+        return commit_sha.casefold() in bases
 
     async def get_work_item(self, work_item_id: int) -> dict[str, Any]:
         return await self._get_json(

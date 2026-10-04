@@ -5,8 +5,8 @@ import pytest
 
 from know_your_project.domain.artifacts import FactCandidate, Provenance, SourceArtifact
 from know_your_project.domain.ids import ArtifactId, ProjectId
-from know_your_project.extraction.models import ParsedArtifact
-from know_your_project.extraction.service import ExtractionService
+from know_your_project.extraction.models import DeterministicFacts, ParsedArtifact
+from know_your_project.extraction.service import ExtractionService, UnsupportedArtifactError
 
 
 class _Parser:
@@ -30,15 +30,28 @@ def _artifact() -> SourceArtifact:
     )
 
 
-async def test_unsupported_binary_is_not_sent_to_llm() -> None:
+async def test_unsupported_artifact_raises_instead_of_reporting_empty() -> None:
+    # A missing parser must never be reported the same way as "genuinely zero
+    # facts": the caller uses that signal to retire previously known facts,
+    # and "we don't know how to parse this" says nothing about whether the
+    # artifact's content changed.
     extractor = AsyncMock()
     service = ExtractionService([], extractor)
-    result = await service.extract(SourceArtifact(
-        project_id=ProjectId("p"), artifact_id=ArtifactId("asset"), kind="source",
-        revision="1", content="SECRET", observed_at=datetime.now(UTC), path="asset.bin",
-    ))
-    assert result == []
+    with pytest.raises(UnsupportedArtifactError):
+        await service.extract(SourceArtifact(
+            project_id=ProjectId("p"), artifact_id=ArtifactId("asset"), kind="source",
+            revision="1", content="SECRET", observed_at=datetime.now(UTC), path="asset.bin",
+        ))
     extractor.extract.assert_not_called()
+
+
+async def test_extraction_producing_no_facts_returns_an_empty_list() -> None:
+    # Unlike the unsupported-artifact case above, a parser that ran and an
+    # extractor that genuinely found nothing is a legitimate empty result.
+    extractor = AsyncMock()
+    extractor.extract.return_value = []
+    service = ExtractionService([_Parser()], extractor)
+    assert await service.extract(_artifact()) == []
 
 
 async def test_deleted_artifact_is_not_sent_to_llm() -> None:
@@ -108,3 +121,36 @@ async def test_prefixed_verbatim_source_excerpt_is_rejected() -> None:
     )]
     service = ExtractionService([_Parser()], extractor)
     assert await service.extract(_artifact()) == []
+
+
+class _DeterministicParser:
+    def supports(self, artifact):
+        return True
+
+    def parse(self, artifact):
+        return DeterministicFacts(facts=[FactCandidate(
+            subject="Common.LongText",
+            predicate="translation [nb-NO]",
+            # Appears verbatim in the file, which the LLM echo filter rejects.
+            value="private void HighlySensitiveImplementationSecret() {}",
+            confidence=1.0,
+            provenance=Provenance(source_kind="git", source_id="secret"),
+        )])
+
+
+async def test_deterministic_facts_skip_the_llm_and_the_echo_filter() -> None:
+    extractor = AsyncMock()
+    service = ExtractionService([_DeterministicParser()], extractor)
+    facts = await service.extract(_artifact())
+    assert [f.subject for f in facts] == ["Common.LongText"]
+    extractor.extract.assert_not_called()
+
+
+async def test_empty_deterministic_result_is_a_legitimate_empty_list() -> None:
+    class _Empty(_DeterministicParser):
+        def parse(self, artifact):
+            return DeterministicFacts()
+
+    extractor = AsyncMock()
+    assert await ExtractionService([_Empty()], extractor).extract(_artifact()) == []
+    extractor.extract.assert_not_called()

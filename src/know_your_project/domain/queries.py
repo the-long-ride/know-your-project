@@ -16,6 +16,14 @@ class KnowledgeQuery(BaseModel):
 class ReleaseKnowledgeQuery(BaseModel):
     project_id: ProjectId
     text: str = Field(min_length=1)
+    # Which deployment environment the answer is about. None means the
+    # configured default (the first environment, conventionally production),
+    # so an unqualified question is answered about production rather than
+    # about whatever branch happened to move last.
+    environment: str | None = None
+    # Anchors a release-mode environment to a specific release instead of its
+    # current one. Meaningless for a head-mode environment, which tracks a
+    # branch tip and has no releases; the query service rejects that pairing.
     release_id: ReleaseId | None = None
     limit: int = Field(default=10, ge=1, le=50)
 

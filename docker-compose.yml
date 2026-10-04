@@ -2,7 +2,7 @@ services:
   neo4j:
     image: neo4j:5.26-community
     environment:
-      NEO4J_AUTH: neo4j/local-development-password
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?NEO4J_PASSWORD must be set in .env}
     volumes:
       - neo4j-data:/data
     expose:
@@ -10,7 +10,16 @@ services:
 
   app:
     build: .
-    env_file: .env
+    environment:
+      # The only settings read from the environment; everything else is set
+      # in the web UI (http://localhost:8000/ui) and stored in app-data. Set
+      # neo4j_uri there to bolt://neo4j:7687, the database's in-network name.
+      KYP_ADMIN_USERNAME: ${KYP_ADMIN_USERNAME:?KYP_ADMIN_USERNAME must be set in .env}
+      KYP_ADMIN_PASSWORD: ${KYP_ADMIN_PASSWORD:?KYP_ADMIN_PASSWORD must be set in .env}
+    volumes:
+      # Settings (secrets encrypted; with no OS keyring in the container the
+      # key file lives here too, so protect this volume) and sync state.
+      - app-data:/app/data
     depends_on:
       - neo4j
     ports:
@@ -18,3 +27,4 @@ services:
 
 volumes:
   neo4j-data:
+  app-data:

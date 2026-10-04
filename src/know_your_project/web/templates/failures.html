@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}Failures{% endblock %}
+{% block content %}
+<h1>Failed files</h1>
+{% if error %}<p class="flash flash-error">{{ error }}</p>{% endif %}
+<section class="card">
+  {% if rows %}
+  <div class="table-wrap"><table>
+    <thead><tr><th>Repository</th><th>Ref</th><th>File</th><th>Attempts</th></tr></thead>
+    <tbody>
+      {% for repo, ref, artifact, attempts in rows %}
+      <tr><td>{{ repo }}</td><td><code>{{ ref }}</code></td><td><code>{{ artifact }}</code></td><td>{{ attempts }}</td></tr>
+      {% endfor %}
+    </tbody>
+  </table></div>
+  <form method="post" action="{{ path_for('failures_retry') }}" class="actions">
+    <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
+    <button type="submit" class="primary">Retry all failed files</button>
+    <span class="muted">Clears their attempt counts; the next sync retries them.</span>
+  </form>
+  {% else %}
+  <p class="muted">No failed files.</p>
+  {% endif %}
+</section>
+<section class="card">
+  <h2>Run a sync</h2>
+  <form method="post" action="{{ path_for('sync_start') }}" class="actions">
+    <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
+    <button type="submit"{% if running %} disabled{% endif %}>Start sync</button>
+    {% if running %}<span class="muted">A sync is running.</span>{% endif %}
+  </form>
+</section>
+{% endblock %}

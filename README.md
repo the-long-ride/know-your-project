@@ -28,6 +28,93 @@ Azure DevOps
 
 Graphiti is an internal module behind the project knowledge interface. The application owns release identity and exact fact invalidation; canonical facts do not use Graphiti's automatic `add_episode` or `add_triplet` contradiction path.
 
+```mermaid
+flowchart LR
+    subgraph AZDO["Azure DevOps"]
+        AGit["Git repos<br/>(source, docs, mockups)"]
+        AWI["Work items<br/>(PBI / story / bug)"]
+        ATags["Release tags"]
+    end
+
+    subgraph Ingestion["Ingestion"]
+        Hook["Webhook<br/>POST /hooks/azure-devops"]
+        Recon["Periodic reconciliation<br/>(RECONCILIATION_INTERVAL_SECONDS)"]
+        Check["Revision checkpoints"]
+    end
+
+    subgraph Extraction["Extraction"]
+        Parsers["Deterministic parsers<br/>(source / docs / HTML mockups)"]
+        LLM["Self-hosted semantic<br/>extraction LLM<br/>(e.g. granite4.2:3b)"]
+    end
+
+    subgraph Knowledge["Knowledge & revisions"]
+        RevEngine["Deterministic revision engine<br/>(release-time fact invalidation)"]
+        Graphiti["Graphiti + Neo4j<br/>(private temporal graph)"]
+    end
+
+    subgraph MCP["Read-only MCP surface"]
+        Authz["Project authorization<br/>+ safe projection"]
+        Tools["7 read-only MCP tools<br/>search_project_knowledge, get_feature,<br/>get_component, get_release_changes,<br/>compare_releases, trace_work_item,<br/>get_screen_spec"]
+    end
+
+    Clients["MCP clients<br/>(Claude, Codex, ...)"]
+
+    AGit --> Hook
+    AWI --> Hook
+    ATags --> Recon
+    AGit --> Recon
+    AWI --> Recon
+    Hook --> Check
+    Recon --> Check
+    Check --> Parsers
+    Parsers --> LLM
+    LLM --> RevEngine
+    RevEngine --> Graphiti
+    Graphiti --> Authz
+    Authz --> Tools
+    Tools -- "Streamable HTTP /mcp<br/>bearer JWT" --> Clients
+```
+
+## Ingestion and knowledge-build flow
+
+There is no separate "build" command: a webhook delivery or the periodic reconciliation loop both feed the same `IngestionPipeline`. The first reconciliation pass for a ref does a full backfill (no checkpoint yet); every pass after that only diffs changed files. Facts are written to Graphiti as content-addressed edges, so reprocessing the same fact version is idempotent and never resurrects a fact that history already invalidated.
+
+```mermaid
+flowchart TB
+    subgraph Trigger
+        WH["Webhook event<br/>(git push / workitem.*)"]
+        RC["Reconciliation loop<br/>(every N sec, or first run)"]
+    end
+
+    WH --> Sync
+    RC --> Sync
+
+    Sync["ReconciliationService<br/>sync_ref / sync_work_item<br/>diff vs. checkpoint, or full backfill"]
+    Sync -->|"SourceArtifact[]"| Persist
+
+    Persist["IngestionPipeline._persist_one<br/>(plan → apply → record, per artifact)"]
+    Persist --> Extract
+    Persist -.->|advance sha/revision<br/>regardless of failures| Checkpoint[("SqliteCheckpointStore")]
+
+    Extract["ExtractionService<br/>parser (source/html/doc/work-item)<br/>+ LocalKnowledgeExtractor (OpenAI-compatible LLM)"]
+    Extract -->|"FactCandidate[]"| Plan
+
+    Plan["RevisionEngine.plan<br/>diff candidates vs. active facts"]
+    Plan -->|"RevisionPlan.mutations"| Apply
+    Plan -.->|replace_active_facts| RevStore[("SqliteRevisionStore")]
+
+    Apply["GraphitiKnowledgeRepository.apply<br/>UpsertFact -> EntityNode(s) + EntityEdge (+embeddings)<br/>InvalidateFact -> set invalid_at/expired_at"]
+    Apply --> Neo4j[("Neo4j")]
+
+    subgraph ReadPath["Read path"]
+        Client["MCP client<br/>(Claude / Codex, bearer JWT)"]
+        Tools["KnowledgeTools<br/>(7 read-only MCP tools)"]
+        Query["ReleaseQueryService<br/>authorize + scope query"]
+        Client --> Tools --> Query
+        Query -->|"search (scoped, as-of release)"| Neo4j
+    end
+```
+
 ## MCP protocol and tools
 
 The service uses the official Model Context Protocol Python SDK v2 (`mcp>=2.2,<3`) and negotiates the current `2026-07-28` protocol. Streamable HTTP is served at `/mcp` in stateless JSON-response mode.
@@ -42,7 +129,24 @@ The public MCP surface is intentionally limited to exactly seven read-only tools
 - `trace_work_item`
 - `get_screen_spec`
 
-Project-wide work-item knowledge and release-scoped software facts are searched together at the selected release timestamp. Live branch facts remain excluded from the public release query path.
+Project-wide work-item knowledge and release-scoped software facts are searched together at the selected release timestamp.
+
+## Environments
+
+Queries are answered about a deployment environment. An environment names a ref and how that ref is anchored in time:
+
+- `release` mode answers as of the newest release tag whose commit is contained in the environment's branch, so production keeps reporting the shipped release after the branch moves on.
+- `head` mode answers from the current tip of the branch, which is what a development environment tracking every commit needs.
+
+```env
+AZDO_ENVIRONMENTS=PROD:refs/heads/main:release,STAGING:refs/heads/staging:release,DEV:refs/heads/develop
+```
+
+Each entry is `name:ref[:mode]`. Mode is optional and defaults to `head`, so only release-tracking environments spell it out. A single production environment on `refs/heads/main` is the default and needs no configuration at all.
+
+Every read-only tool accepts an optional `environment`; omitting it answers about the first configured environment, so list production first. Release-mode environments also accept `release` to pin a specific release instead of the current one.
+
+Release membership is derived, not configured: after a tag is synchronized, its commit is tested for containment in each release-mode environment's branch head via the Azure DevOps merge-base API. A commit can be contained in several branches, so one release can legitimately belong to more than one environment. Environments share the single temporal release timeline rather than duplicating facts per environment — each simply reads it at its own release timestamp.
 
 ## Authentication
 
@@ -53,7 +157,7 @@ HTTP MCP requests use bearer JWTs verified against the configured JWKS endpoint.
 - audience
 - expiration
 - subject
-- optional required scopes configured by `MCP_REQUIRED_SCOPES`
+- optional required scopes configured by `mcp_required_scopes`
 
 Project authorization is then derived from the token's `projects` claim. The MCP resource-server URL is published as resource metadata, while JWT audience validation remains explicit in the verifier.
 
@@ -61,10 +165,15 @@ Project authorization is then derived from the token's `projects` claim. The MCP
 
 Repository synchronization currently recognizes:
 
-- source: `.cs`, `.py`, `.ts`, `.tsx`, `.js`, `.java`, `.go`, `.rs`
-- documents: `.md`, `.txt`, `.rst`
-- mockups/templates: `.html`, `.htm`
-- Azure DevOps work items: PBIs, user stories, bugs, and configured work-item types routed through the same semantic extraction pipeline
+- **Source** (`.cs`, `.py`, `.ts`, `.tsx`, `.js`, `.java`, `.go`, `.rs`): LLM extraction.
+- **Documents** (`.md`, `.txt`, `.rst`): LLM extraction.
+- **HTML mockups** (`.html`, `.htm`): LLM extraction.
+- **Translations** (`.resx` per culture, and i18n `.json` in `i18n`/`locale`/`translations` folders or named like a culture, e.g. `nb.json`): deterministic, no LLM. One fact per key per culture, e.g. `Common.Save | translation [nb-NO] | Lagre`. Other `.json` files aren't indexed.
+- **UI templates** (Angular `.component.html` and Razor `.cshtml`): deterministic, no LLM. Each label or translation key a screen shows becomes a fact with its position: element kind, enclosing form/dialog/card/table, and nearest heading. A link fact from the key back to the screen joins the two, so "where is the *Send faktura* button?" connects the translated text to its screen.
+- **Project files** (`.csproj`): deterministic, no LLM. Target frameworks, package references with versions, project references.
+- **Azure DevOps work items**: PBIs, user stories, bugs, and configured work-item types, routed through the same semantic extraction pipeline.
+
+Vendored and generated files are never downloaded or indexed: `node_modules/`, `wwwroot/lib/`, `bin/`, `obj/`, `dist/`, `*.min.js`, `*.map`, `*.designer.cs`, lock files and similar (full list in [exclusions.py](src/know_your_project/ingestion/exclusions.py)). Add your own with the `index_exclude_patterns` setting. `.scss`, `.css` and `.al` are not indexed.
 
 Source is deterministically parsed before the local LLM receives bounded internal context. Source-extension matching is case-insensitive. HTML is converted to screen/action/field semantics rather than exposed as markup through MCP.
 
@@ -83,55 +192,63 @@ Work-item reconciliation stores revision checkpoints independently from Git refs
 
 ## Graphiti and local models
 
-The project pins `graphiti-core>=0.30.2,<0.31`, the Graphiti minor line exercised by CI. Because the project intentionally does not commit a generated `uv.lock`, keeping the pre-1 Graphiti dependency within the tested minor line avoids silent API jumps during builds. Graphiti and Neo4j remain private services.
+The project pins `graphiti-core>=0.30.2,<0.31`, the Graphiti minor line exercised by CI, and commits a generated `uv.lock` for reproducible builds. Graphiti and Neo4j remain private services.
 
 Semantic extraction uses an OpenAI-compatible self-hosted endpoint such as Ollama or vLLM. For a lightweight local setup, the recommended models are:
 
 ```bash
-ollama pull granite4:3b
+ollama pull granite4.2:3b
 ollama pull granite-embedding:30m
 ```
 
-Configure them with:
+These are the defaults of the `local_llm_model` and `local_embedding_model` settings.
 
-```env
-LOCAL_LLM_MODEL=granite4:3b
-LOCAL_EMBEDDING_MODEL=granite-embedding:30m
-```
-
-`granite4:3b` is the recommended lightweight default for semantic extraction when `gpt-oss:20b` is too large. `granite-embedding:30m` is the recommended lightweight embedding model. The previous examples, `gpt-oss:20b` and `nomic-embed-text`, remain valid alternatives.
+`granite4.2:3b` is the recommended lightweight default for semantic extraction when `gpt-oss:20b` is too large. `granite-embedding:30m` is the recommended lightweight embedding model. The previous examples, `gpt-oss:20b` and `nomic-embed-text`, remain valid alternatives.
 
 No external model provider is required for proprietary source processing. Azure DevOps and local LLM clients reuse long-lived HTTP transports rather than creating a new connection pool per request.
 
 ## Configuration
 
+Settings are stored in the app's settings database (`data/state.db`) and edited with the `kyp` CLI or the admin web UI; secrets (`azdo_token`, `azdo_webhook_secret`, `neo4j_password`, `local_llm_api_key`) are encrypted there with a key held in the OS keyring. The only environment variables are the web UI's admin login, `KYP_ADMIN_USERNAME` and `KYP_ADMIN_PASSWORD`. An existing `.env` can be imported once with `kyp settings import-env .env`.
+
 ```bash
-cp .env.example .env
+uv run kyp settings show
+uv run kyp settings set azdo_project YourProject
+uv run kyp settings set azdo_token        # secrets are prompted for, without echo
+uv run kyp settings test                  # checks Azure DevOps, Neo4j, models, JWKS
 ```
 
-At minimum configure Azure DevOps access, Neo4j credentials, local model endpoints, JWT verification, and `AZDO_WEBHOOK_SECRET`.
+Only credentials and trust settings must be supplied: `azdo_organization`, `azdo_project`, `azdo_token`, `azdo_webhook_secret`, `neo4j_password`, `mcp_jwt_jwks_uri`, `mcp_jwt_issuer`, and `mcp_jwt_audience`. These deliberately have no defaults, since a shipped default would be either a lookup-able shared secret or an unintended trust anchor.
+
+Service topology and local model names default to the documented local-development setup (`bolt://localhost:7687`, `http://localhost:11434/v1`, `granite4.2:3b`, `granite-embedding:30m`). See [GUIDELINE.md](GUIDELINE.md) for a step-by-step local setup; [settings.py](src/know_your_project/settings.py) is the authoritative list.
 
 Synchronization settings:
 
-- `AZDO_REPOSITORIES`: comma-separated Azure DevOps repository IDs or names to reconcile.
-- `AZDO_TRACKED_REFS`: comma-separated branch refs, for example `refs/heads/main,refs/heads/develop`.
-- `AZDO_RELEASE_TAG_PREFIX`: tag prefix treated as software releases; defaults to `refs/tags/`.
-- `AZDO_WORK_ITEM_TYPES`: comma-separated work-item types to reconcile; defaults to Product Backlog Item, User Story, and Bug.
-- `RECONCILIATION_INTERVAL_SECONDS`: periodic reconciliation interval; defaults to 300 seconds.
+- `azdo_repositories`: comma-separated Azure DevOps repository IDs or names to reconcile.
+- `azdo_environments`: comma-separated `name:ref[:mode]` deployment environments. They define both which refs are synced and what a query can ask about.
+  - `mode` is `release` (answers as of the newest release tag contained in `ref`) or `head` (answers from the current tip of `ref`), and defaults to `head`.
+  - The setting defaults to `PROD:refs/heads/main:release`.
+  - The first entry is the default environment for queries that name none.
+- `azdo_release_tag_pattern`: regex, matched against the full ref name, for tags treated as software releases. Defaults to `refs/tags/v?\d+(\.\d+){1,2}`: final versions only, no pre-release builds.
+- `azdo_release_limit`: how many of the newest releases, by commit date, to index. Defaults to `5`. The oldest in the window is backfilled in full, and each newer one is diffed against its predecessor.
+- `azdo_work_item_types`: comma-separated work-item types to reconcile. Defaults to Product Backlog Item, User Story, and Bug.
+- `reconciliation_interval_seconds`: periodic reconciliation interval while serving. Defaults to 300 seconds.
+- `index_exclude_patterns`: extra comma-separated path globs never to index, on top of the built-in list of vendored and generated files.
+- `index_resource_classes`: `.resx` resource class names that Razor views reference bare (`@Common.Save`), so those labels link to their translations. Defaults to `Common`.
 
 MCP authentication settings:
 
-- `MCP_JWT_JWKS_URI`: JWKS URL used to verify bearer-token signatures.
-- `MCP_JWT_ISSUER`: exact expected issuer.
-- `MCP_JWT_AUDIENCE`: exact expected audience.
-- `MCP_RESOURCE_SERVER_URL`: public MCP resource URL, for example `https://knowledge.example/mcp`.
-- `MCP_REQUIRED_SCOPES`: optional comma-separated scopes enforced by the MCP server.
+- `mcp_jwt_jwks_uri`: JWKS URL used to verify bearer-token signatures.
+- `mcp_jwt_issuer`: exact expected issuer.
+- `mcp_jwt_audience`: exact expected audience.
+- `mcp_resource_server_url`: public MCP resource URL, for example `https://knowledge.example/mcp`.
+- `mcp_required_scopes`: optional comma-separated scopes enforced by the MCP server.
 
 Azure DevOps service hooks call:
 
 ```text
 POST /hooks/azure-devops
-x-kyp-webhook-secret: <AZDO_WEBHOOK_SECRET>
+x-kyp-webhook-secret: <azdo_webhook_secret>
 ```
 
 The webhook is an HTTP route, not an MCP tool. It accepts Git push events and Azure DevOps `workitem.*` events. Invalid webhook secrets return `401`; malformed or unsupported payloads return `400`. Periodic reconciliation remains required so missed service-hook events are recovered.
@@ -142,10 +259,12 @@ The webhook is an HTTP route, not an MCP tool. It accepts Git push events and Az
 uv sync --all-groups
 docker compose up -d neo4j
 uv run pytest
-uv run python -m know_your_project.app
+uv run kyp serve
 ```
 
-MCP is served on port `8000`. The Neo4j Bolt port is exposed only inside the Compose network.
+`kyp serve` hosts MCP at `/mcp`, the webhook, `/health`, and the admin web UI at `/ui`, on port `8000` (bound to `127.0.0.1` unless `--host` says otherwise). The web UI requires `KYP_ADMIN_USERNAME` / `KYP_ADMIN_PASSWORD`. Its pages cover settings and connection tests, live sync progress with start and stop, release status, failed files, reset, and test queries. The CLI covers the same ground with `kyp sync`, `kyp status`, `kyp failures`, `kyp reset`, and `kyp query`. `scripts/build_exe.ps1` (Windows) and `scripts/build_exe.sh` (Linux/macOS, or `scripts/build_linux_in_docker.sh` from any Docker host) package all of it as a single executable.
+
+`docker-compose.yml` keeps the Neo4j Bolt port inside the Compose network. The auto-loaded `docker-compose.override.yml` publishes it to `127.0.0.1`, so the host-run app above can reach it. Deployments should bypass that override with `docker compose -f docker-compose.yml up`.
 
 ## Containers
 
@@ -153,7 +272,7 @@ MCP is served on port `8000`. The Neo4j Bolt port is exposed only inside the Com
 docker compose up --build
 ```
 
-The application image performs dependency resolution during image build because this repository does not yet commit a generated `uv.lock`.
+The application image installs from the committed `uv.lock` with `uv sync --frozen`, so builds are reproducible. Run `uv lock` and commit the result after changing `pyproject.toml` dependencies.
 
 ## Verification
 

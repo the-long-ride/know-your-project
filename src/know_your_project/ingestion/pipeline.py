@@ -1,13 +1,49 @@
+import hashlib
+from collections.abc import Sequence
 from datetime import UTC, datetime
+from time import monotonic
 
 from know_your_project.domain.artifacts import SourceArtifact
 from know_your_project.domain.ids import ArtifactId, ProjectId
-from know_your_project.extraction.service import ExtractionService
+from know_your_project.extraction.llm import ModelServerUnavailableError
+from know_your_project.extraction.service import ExtractionService, UnsupportedArtifactError
+from know_your_project.infrastructure.logging import audit
 from know_your_project.ingestion.checkpoints import SqliteCheckpointStore
+from know_your_project.ingestion.models import PendingArtifact
 from know_your_project.knowledge.interfaces import KnowledgeRepository
 from know_your_project.revisions.engine import RevisionEngine
 from know_your_project.revisions.models import Release, RevisionPlan
 from know_your_project.revisions.store import SqliteRevisionStore
+
+
+class PartialReleaseSyncError(Exception):
+    """One or more artifacts failed while persisting a release.
+
+    Raised only after the checkpoint has already been advanced and every
+    successfully processed artifact has already been durably applied: the
+    caller should not mark the release "ready", since spec section 13.3
+    requires every artifact in a release to reach a terminal successful
+    state first, but nothing here needs to be rolled back.
+    """
+
+
+def content_fingerprint(artifact: SourceArtifact) -> str:
+    marker = "deleted" if artifact.deleted else "present"
+    return hashlib.sha256(f"{marker}\0{artifact.content}".encode()).hexdigest()
+
+
+def _duration(seconds: float) -> str:
+    total = int(seconds)
+    days, rest = divmod(total, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
+    if days:
+        return f"{days}d{hours:02d}h{minutes:02d}m"
+    if hours:
+        return f"{hours}h{minutes:02d}m"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
 
 
 class IngestionPipeline:
@@ -57,21 +93,27 @@ class IngestionPipeline:
             scope=scope,
         )
 
-    async def persist(
+    async def _persist_one(
         self,
         *,
+        project: ProjectId,
         project_id: str,
-        repository_name: str,
-        ref: str,
-        sha: str,
-        artifacts: list[SourceArtifact],
+        artifact: SourceArtifact,
+        scope: str,
+        effective_at: datetime,
         release: Release | None,
-    ) -> None:
-        project = ProjectId(project_id)
-        effective_at = release.effective_at if release else datetime.now(UTC)
-        scope = "release" if release else f"branch:{ref}"
-        all_plans: list[tuple[ArtifactId, RevisionPlan]] = []
-        for artifact in artifacts:
+    ) -> bool:
+        """Plan, apply, and record one artifact's facts as a single unit.
+
+        Returns False (and never raises) if this artifact failed, so the
+        caller can keep processing the rest of the batch: one bad file must
+        not make the whole repository unsynchronizable. Applying the graph
+        mutations and updating active_facts back-to-back for just this one
+        artifact — rather than batching both phases across the whole ref —
+        means a failure on a later artifact can never orphan an earlier
+        artifact's edges in a state SQLite doesn't know about.
+        """
+        try:
             plan = await self._plan_artifact(
                 project=project,
                 artifact=artifact,
@@ -79,31 +121,192 @@ class IngestionPipeline:
                 effective_at=effective_at,
                 release=release,
             )
-            all_plans.append((artifact.artifact_id, plan))
+        except UnsupportedArtifactError:
+            # No parser for this artifact: leave its previously known facts
+            # untouched rather than treating "we can't parse it" as if the
+            # artifact had genuinely become fact-less.
+            return True
+        except ModelServerUnavailableError:
+            # Not this artifact's fault: every remaining one would fail the
+            # same way. Stop the whole sync before the checkpoint advances,
+            # so a rerun resumes here once the model server is back.
+            raise
+        except Exception as exc:  # noqa: BLE001 - per-artifact isolation boundary
+            self._audit_artifact_failure("artifact_extraction_failed", project_id, artifact, exc)
+            return False
 
-        # Preserve the two-phase ordering: no revision/checkpoint state advances until
-        # every graph mutation for this ref has succeeded.
-        for _, plan in all_plans:
+        try:
             await self._repository.apply(project_id, plan.mutations)
-        for artifact_id, plan in all_plans:
             await self._revision_store.replace_active_facts(
-                project, artifact_id, plan.active_versions, scope
+                project, artifact.artifact_id, plan.active_versions, scope
             )
+        except Exception as exc:  # noqa: BLE001 - per-artifact isolation boundary
+            self._audit_artifact_failure("artifact_persist_failed", project_id, artifact, exc)
+            return False
+        return True
+
+    @staticmethod
+    def _audit_artifact_failure(
+        event: str, project_id: str, artifact: SourceArtifact, exc: Exception
+    ) -> None:
+        audit(
+            event,
+            project_id=project_id,
+            artifact_id=str(artifact.artifact_id),
+            error_type=type(exc).__name__,
+        )
+
+    async def persist(
+        self,
+        *,
+        project_id: str,
+        repository_name: str,
+        ref: str,
+        sha: str,
+        artifacts: Sequence[SourceArtifact | PendingArtifact],
+        release: Release | None,
+    ) -> None:
+        project = ProjectId(project_id)
+        effective_at = release.effective_at if release else datetime.now(UTC)
+        scope = "release" if release else f"branch:{ref}"
+        failures: list[ArtifactId] = []
+        resumed = 0
+        processed = 0
+        total = len(artifacts)
+        started = monotonic()
+        audit(
+            "sync_started",
+            project_id=project_id,
+            repository=repository_name,
+            ref=ref,
+            total=total,
+        )
+        # Files that failed on an earlier run go last: they tend to fail again
+        # (and a timeout burns minutes each), so a resume reaches unfinished
+        # work first. The sort is stable, so the order is otherwise unchanged.
+        failed_before = await self._checkpoints.list_failed(project_id, repository_name, ref)
+        ordered = sorted(artifacts, key=lambda a: str(a.artifact_id) in failed_before)
+        for index, item in enumerate(ordered, start=1):
+            # Skip artifacts already fully applied for this ref with this
+            # exact content: that is what makes a stopped backfill resumable
+            # instead of re-extracting everything. Failures are never
+            # recorded as done, so they are attempted again on the next run.
+            done = await self._checkpoints.get_fingerprint(
+                project_id, repository_name, ref, str(item.artifact_id)
+            )
+            if isinstance(item, PendingArtifact):
+                # Checked against the blob id before downloading anything.
+                if done is not None and done == item.fingerprint:
+                    resumed += 1
+                    continue
+                artifact = await item.load()
+                fingerprint = item.fingerprint or content_fingerprint(artifact)
+            else:
+                artifact = item
+                fingerprint = content_fingerprint(artifact)
+            if done is not None and done == content_fingerprint(artifact):
+                # Finished under a content hash (recorded before blob ids
+                # were used): unchanged, so re-record it by blob id, letting
+                # later resumes skip it without the download.
+                if fingerprint != done:
+                    await self._checkpoints.set_fingerprint(
+                        project_id, repository_name, ref, str(item.artifact_id), fingerprint
+                    )
+                resumed += 1
+                continue
+            ok = await self._persist_one(
+                project=project,
+                project_id=project_id,
+                artifact=artifact,
+                scope=scope,
+                effective_at=effective_at,
+                release=release,
+            )
+            processed += 1
+            artifact_id = str(artifact.artifact_id)
+            if ok:
+                await self._checkpoints.set_fingerprint(
+                    project_id, repository_name, ref, artifact_id, fingerprint
+                )
+                if artifact_id in failed_before:
+                    await self._checkpoints.set_failed(
+                        project_id, repository_name, ref, artifact_id, False
+                    )
+            else:
+                failures.append(artifact.artifact_id)
+                attempts = await self._checkpoints.set_failed(
+                    project_id, repository_name, ref, artifact_id, True
+                )
+                audit(
+                    "artifact_failure_recorded",
+                    ref=ref,
+                    artifact_id=artifact_id,
+                    attempts=attempts,
+                )
+            # Skipped artifacts take no time, so the ETA is the average time of
+            # the artifacts actually extracted this run, times what's left.
+            elapsed = monotonic() - started
+            audit(
+                "sync_progress",
+                ref=ref,
+                artifact_id=str(artifact.artifact_id),
+                done=index,
+                total=total,
+                percent=round(100 * index / total, 1),
+                skipped=resumed,
+                failed=len(failures),
+                elapsed=_duration(elapsed),
+                eta=_duration(elapsed / processed * (total - index)),
+            )
+
+        audit(
+            "sync_finished",
+            project_id=project_id,
+            repository=repository_name,
+            ref=ref,
+            total=total,
+            skipped=resumed,
+            extracted=processed - len(failures),
+            failed=len(failures),
+            elapsed=_duration(monotonic() - started),
+        )
         if release is not None:
             await self._revision_store.snapshot_release(project, release.release_id)
+        # The checkpoint advances regardless of per-artifact failures above:
+        # refusing to advance it here would mean one bad file blocks every
+        # later commit on this ref forever, which spec section 13.3
+        # explicitly rules out. Failures are recorded via audit() instead;
+        # they do not yet feed an automatic retry queue.
         await self._checkpoints.set(project_id, repository_name, ref, sha)
+
+        if failures:
+            audit(
+                "ref_persisted_with_failures",
+                project_id=project_id,
+                repository=repository_name,
+                ref=ref,
+                sha=sha,
+                failed_artifact_count=len(failures),
+            )
+            if release is not None:
+                raise PartialReleaseSyncError(
+                    f"{len(failures)} artifact(s) failed while persisting "
+                    f"release {release.release_id!r}"
+                )
 
     async def persist_project_artifact(
         self, project_id: ProjectId, artifact: SourceArtifact
     ) -> None:
         scope = "project"
-        plan = await self._plan_artifact(
+        ok = await self._persist_one(
             project=project_id,
+            project_id=str(project_id),
             artifact=artifact,
             scope=scope,
             effective_at=artifact.observed_at,
+            release=None,
         )
-        await self._repository.apply(str(project_id), plan.mutations)
-        await self._revision_store.replace_active_facts(
-            project_id, artifact.artifact_id, plan.active_versions, scope
-        )
+        if not ok:
+            raise RuntimeError(
+                f"failed to persist project artifact {artifact.artifact_id!r}"
+            )

@@ -5,20 +5,32 @@ requires-python = ">=3.12"
 dependencies = [
   "aiosqlite>=0.20,<1",
   "beautifulsoup4>=4.12,<5",
+  "cryptography>=44",
+  "fastapi>=0.115",
   "graphiti-core>=0.30.2,<0.31",
   "httpx>=0.28,<1",
+  "itsdangerous>=2.2",
+  "jinja2>=3.1",
+  "keyring>=25",
   "lxml>=5,<7",
   "mcp>=2.2,<3",
   "pydantic>=2.10,<3",
   "pydantic-settings>=2.7,<3",
   "pyjwt[crypto]>=2.10,<3",
+  "python-multipart>=0.0.20",
   "tree-sitter>=0.24,<1",
   "tree-sitter-language-pack>=0.7,<1",
+  "typer>=0.15",
+  "uvicorn>=0.34",
 ]
+
+[project.scripts]
+kyp = "know_your_project.cli:main"
 
 [dependency-groups]
 dev = [
   "mypy>=1.14,<2",
+  "pyinstaller>=6.11",
   "pytest>=8.3,<10",
   "pytest-asyncio>=0.25,<2",
   "respx>=0.22,<1",
@@ -40,3 +52,4 @@ line-length = 100
 python_version = "3.12"
 strict = true
 packages = ["know_your_project"]
+mypy_path = "src"

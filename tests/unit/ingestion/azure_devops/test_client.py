@@ -18,6 +18,72 @@ async def test_list_refs() -> None:
     assert refs[0].object_id == "a" * 40
 
 
+@respx.mock
+async def test_list_refs_resolves_annotated_tags_to_their_commit() -> None:
+    """An annotated tag's objectId is the tag object, not a commit; the
+    commit it points at is only exposed as peeledObjectId with peelTags."""
+    route = respx.get("https://dev.azure.com/acme/P/_apis/git/repositories/r/refs").mock(
+        return_value=httpx.Response(200, json={"value": [
+            {"name": "refs/tags/v1", "objectId": "t" * 40, "peeledObjectId": "c" * 40},
+            {"name": "refs/tags/v2", "objectId": "d" * 40},
+        ]})
+    )
+    client = AzureDevOpsClient(base_url="https://dev.azure.com/acme", project="P", token="t")
+    refs = await client.list_refs("r")
+    await client.aclose()
+
+    assert route.calls.last.request.url.params["peelTags"] == "true"
+    assert [r.object_id for r in refs] == ["c" * 40, "d" * 40]
+
+
+@respx.mock
+async def test_get_ref_returns_exact_match_resolved_to_commit() -> None:
+    route = respx.get("https://dev.azure.com/acme/P/_apis/git/repositories/r/refs").mock(
+        # `filter` is a prefix match, so a longer sibling tag comes back too.
+        return_value=httpx.Response(200, json={"value": [
+            {"name": "refs/tags/1.00", "objectId": "t" * 40, "peeledObjectId": "c" * 40},
+            {"name": "refs/tags/1.0", "objectId": "t" * 40, "peeledObjectId": "e" * 40},
+        ]})
+    )
+    client = AzureDevOpsClient(base_url="https://dev.azure.com/acme", project="P", token="t")
+    ref = await client.get_ref("r", "refs/tags/1.0")
+    await client.aclose()
+
+    sent = route.calls.last.request.url.params
+    assert sent["filter"] == "tags/1.0"
+    assert sent["peelTags"] == "true"
+    assert ref is not None and ref.object_id == "e" * 40
+
+
+@respx.mock
+async def test_get_ref_returns_none_for_missing_ref() -> None:
+    respx.get("https://dev.azure.com/acme/P/_apis/git/repositories/r/refs").mock(
+        return_value=httpx.Response(200, json={"value": []})
+    )
+    client = AzureDevOpsClient(base_url="https://dev.azure.com/acme", project="P", token="t")
+    ref = await client.get_ref("r", "refs/tags/gone")
+    await client.aclose()
+    assert ref is None
+
+
+@respx.mock
+async def test_file_text_requests_commit_version_type_and_text_format() -> None:
+    route = respx.get(
+        "https://dev.azure.com/acme/P/_apis/git/repositories/r/items"
+    ).mock(return_value=httpx.Response(200, text="public class Foo {}"))
+    client = AzureDevOpsClient(base_url="https://dev.azure.com/acme", project="P", token="t")
+
+    content = await client.file_text("r", "/src/Foo.cs", "a" * 40)
+    await client.aclose()
+
+    assert content == "public class Foo {}"
+    sent = route.calls.last.request.url.params
+    assert sent["versionDescriptor.version"] == "a" * 40
+    assert sent["versionDescriptor.versionType"] == "commit"
+    assert sent["$format"] == "text"
+    assert sent["includeContent"] == "true"
+
+
 async def test_client_reuses_one_http_transport(monkeypatch) -> None:
     created = []
 
@@ -44,3 +110,67 @@ async def test_client_reuses_one_http_transport(monkeypatch) -> None:
     await client.list_refs("r")
     await client.aclose()
     assert len(created) == 1
+
+
+@respx.mock
+async def test_changed_files_diffs_commits_and_returns_blob_ids() -> None:
+    """Without explicit version types Azure DevOps reads the shas as branch
+    names and 404s, which broke every incremental sync."""
+    route = respx.get("https://dev.azure.com/acme/P/_apis/git/repositories/r/diffs/commits").mock(
+        return_value=httpx.Response(200, json={"changes": [
+            {"changeType": "edit", "item": {"path": "/a.cs", "objectId": "1" * 40}},
+            {"changeType": "delete", "item": {"path": "/b.cs"}},
+        ]})
+    )
+    client = AzureDevOpsClient(base_url="https://dev.azure.com/acme", project="P", token="t")
+    changes = await client.changed_files("r", "a" * 40, "b" * 40)
+    await client.aclose()
+
+    sent = route.calls.last.request.url.params
+    assert sent["baseVersionType"] == "commit"
+    assert sent["targetVersionType"] == "commit"
+    assert [(c.path, c.object_id) for c in changes] == [("/a.cs", "1" * 40), ("/b.cs", None)]
+
+
+@respx.mock
+async def test_list_files_returns_blob_ids_and_skips_folders() -> None:
+    respx.get("https://dev.azure.com/acme/P/_apis/git/repositories/r/items").mock(
+        return_value=httpx.Response(200, json={"value": [
+            {"path": "/", "isFolder": True, "objectId": "f" * 40},
+            {"path": "/a.cs", "objectId": "1" * 40},
+        ]})
+    )
+    client = AzureDevOpsClient(base_url="https://dev.azure.com/acme", project="P", token="t")
+    files = await client.list_files("r", "a" * 40)
+    await client.aclose()
+    assert [(f.path, f.object_id) for f in files] == [("/a.cs", "1" * 40)]
+
+
+@respx.mock
+async def test_changed_files_pages_through_every_change(monkeypatch) -> None:
+    """Azure DevOps returns only 100 changes per call by default (verified:
+    100 of 2061 between two Bravo tags), so a large diff must be paged."""
+    monkeypatch.setattr(client_module, "_DIFF_PAGE_SIZE", 2)
+
+    def page(*paths: str) -> httpx.Response:
+        return httpx.Response(200, json={"changes": [
+            {"changeType": "edit", "item": {"path": p, "objectId": "1" * 40}} for p in paths
+        ]})
+
+    folder = {"changeType": "edit", "item": {"path": "/Weird.cs", "isFolder": True}}
+    first = page("/a.cs")
+    first_body = {"changes": [folder, *httpx.Response.json(first)["changes"]]}
+    route = respx.get("https://dev.azure.com/acme/P/_apis/git/repositories/r/diffs/commits").mock(
+        side_effect=[
+            httpx.Response(200, json=first_body), page("/c.cs", "/d.cs"), page("/e.cs"),
+        ]
+    )
+    client = AzureDevOpsClient(base_url="https://dev.azure.com/acme", project="P", token="t")
+    changes = await client.changed_files("r", "a" * 40, "b" * 40)
+    await client.aclose()
+
+    # The folder is dropped even though its name looks like a source file,
+    # but still counts toward the $skip offset.
+    assert [c.path for c in changes] == ["/a.cs", "/c.cs", "/d.cs", "/e.cs"]
+    sent = [(c.request.url.params["$top"], c.request.url.params["$skip"]) for c in route.calls]
+    assert sent == [("2", "0"), ("2", "2"), ("2", "4")]
