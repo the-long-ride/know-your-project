@@ -156,6 +156,52 @@ class IngestionPipeline:
             error_type=type(exc).__name__,
         )
 
+    async def _record_failure(
+        self,
+        project_id: str,
+        repository_name: str,
+        ref: str,
+        artifact_id: ArtifactId,
+        failures: list[ArtifactId],
+    ) -> None:
+        failures.append(artifact_id)
+        attempts = await self._checkpoints.set_failed(
+            project_id, repository_name, ref, str(artifact_id), True
+        )
+        audit(
+            "artifact_failure_recorded",
+            ref=ref,
+            artifact_id=str(artifact_id),
+            attempts=attempts,
+        )
+
+    @staticmethod
+    def _audit_progress(
+        ref: str,
+        artifact_id: ArtifactId,
+        index: int,
+        total: int,
+        skipped: int,
+        failed: int,
+        started: float,
+        processed: int,
+    ) -> None:
+        # Skipped artifacts take no time, so the ETA is the average time of
+        # the artifacts actually extracted this run, times what's left.
+        elapsed = monotonic() - started
+        audit(
+            "sync_progress",
+            ref=ref,
+            artifact_id=str(artifact_id),
+            done=index,
+            total=total,
+            percent=round(100 * index / total, 1),
+            skipped=skipped,
+            failed=failed,
+            elapsed=_duration(elapsed),
+            eta=_duration(elapsed / processed * (total - index)),
+        )
+
     async def persist(
         self,
         *,
@@ -199,7 +245,28 @@ class IngestionPipeline:
                 if done is not None and done == item.fingerprint:
                     resumed += 1
                     continue
-                artifact = await item.load()
+                try:
+                    artifact = await item.load()
+                except ModelServerUnavailableError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - per-artifact isolation boundary
+                    # Downloading or converting can fail for this file alone;
+                    # it must not abort the rest of the sync.
+                    audit(
+                        "artifact_load_failed",
+                        project_id=project_id,
+                        artifact_id=str(item.artifact_id),
+                        error_type=type(exc).__name__,
+                    )
+                    processed += 1
+                    await self._record_failure(
+                        project_id, repository_name, ref, item.artifact_id, failures
+                    )
+                    self._audit_progress(
+                        ref, item.artifact_id, index, total, resumed, len(failures),
+                        started, processed,
+                    )
+                    continue
                 fingerprint = item.fingerprint or content_fingerprint(artifact)
             else:
                 artifact = item
@@ -233,30 +300,12 @@ class IngestionPipeline:
                         project_id, repository_name, ref, artifact_id, False
                     )
             else:
-                failures.append(artifact.artifact_id)
-                attempts = await self._checkpoints.set_failed(
-                    project_id, repository_name, ref, artifact_id, True
+                await self._record_failure(
+                    project_id, repository_name, ref, artifact.artifact_id, failures
                 )
-                audit(
-                    "artifact_failure_recorded",
-                    ref=ref,
-                    artifact_id=artifact_id,
-                    attempts=attempts,
-                )
-            # Skipped artifacts take no time, so the ETA is the average time of
-            # the artifacts actually extracted this run, times what's left.
-            elapsed = monotonic() - started
-            audit(
-                "sync_progress",
-                ref=ref,
-                artifact_id=str(artifact.artifact_id),
-                done=index,
-                total=total,
-                percent=round(100 * index / total, 1),
-                skipped=resumed,
-                failed=len(failures),
-                elapsed=_duration(elapsed),
-                eta=_duration(elapsed / processed * (total - index)),
+            self._audit_progress(
+                ref, artifact.artifact_id, index, total, resumed, len(failures),
+                started, processed,
             )
 
         audit(

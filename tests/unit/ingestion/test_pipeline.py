@@ -300,6 +300,64 @@ def _pending(name: str, blob: str, content: str = "") -> tuple[PendingArtifact, 
     ), load
 
 
+async def test_load_failure_is_isolated_and_recorded(monkeypatch) -> None:
+    """Downloading or converting a file can fail on its own; that must cost
+    only that file, not the sync."""
+    from know_your_project.ingestion import pipeline as pipeline_module
+
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(pipeline_module, "audit", lambda event, **f: events.append((event, f)))
+    broken = PendingArtifact(
+        artifact_id=ArtifactId("broken"),
+        fingerprint=blob_fingerprint("1" * 40),
+        load=AsyncMock(side_effect=RuntimeError("corrupt")),
+    )
+    good, good_load = _pending("good", "2" * 40, "2")
+    revision_store = AsyncMock()
+    checkpoints = AsyncMock()
+    checkpoints.get_fingerprint.return_value = None
+    checkpoints.list_failed.return_value = set()
+    release = Release(
+        project_id=ProjectId("p"), release_id=ReleaseId("v1"), tag="v1",
+        commit_sha="a" * 40, effective_at=datetime(2026, 9, 1, tzinfo=UTC),
+    )
+
+    with pytest.raises(PartialReleaseSyncError):
+        await _pipeline(revision_store=revision_store, checkpoints=checkpoints).persist(
+            project_id="p", repository_name="r", ref="refs/tags/v1", sha="a" * 40,
+            artifacts=[broken, good], release=release,
+        )
+
+    good_load.assert_awaited_once()
+    revision_store.replace_active_facts.assert_awaited_once()
+    assert revision_store.replace_active_facts.await_args.args[1] == ArtifactId("good")
+    checkpoints.set_failed.assert_awaited_once_with("p", "r", "refs/tags/v1", "broken", True)
+    assert ("artifact_load_failed", {
+        "project_id": "p", "artifact_id": "broken", "error_type": "RuntimeError",
+    }) in events
+    finished = next(f for e, f in events if e == "sync_finished")
+    assert finished["failed"] == 1
+
+
+async def test_model_server_unavailable_during_load_propagates() -> None:
+    down = PendingArtifact(
+        artifact_id=ArtifactId("down"),
+        fingerprint=blob_fingerprint("1" * 40),
+        load=AsyncMock(side_effect=ModelServerUnavailableError("down")),
+    )
+    checkpoints = AsyncMock()
+    checkpoints.get_fingerprint.return_value = None
+    checkpoints.list_failed.return_value = set()
+
+    with pytest.raises(ModelServerUnavailableError):
+        await _pipeline(checkpoints=checkpoints).persist(
+            project_id="p", repository_name="r", ref="refs/heads/main", sha="a" * 40,
+            artifacts=[down], release=None,
+        )
+
+    checkpoints.set.assert_not_awaited()
+
+
 async def test_finished_pending_artifact_is_skipped_without_downloading_it(tmp_path) -> None:
     checkpoints = SqliteCheckpointStore(str(tmp_path / "state.db"))
     await checkpoints.initialize()
