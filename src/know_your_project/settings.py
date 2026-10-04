@@ -13,6 +13,7 @@ INDEXING = "Indexing"
 NEO4J = "Neo4j"
 MODELS = "Local models"
 MCP = "MCP server"
+DOCUMENTS = "Documents"
 
 
 def _meta(group: str, *, secret: bool = False) -> dict[str, Any]:
@@ -130,6 +131,13 @@ class Settings(BaseModel):
         description="Embedding model.",
         json_schema_extra=_meta(MODELS),
     )
+    # Read pictures in Git (screenshots, diagrams) as text, so a vision-capable
+    # model is needed; it only loads when document conversion is enabled.
+    local_vision_model: str = Field(
+        default="qwen2.5vl:7b",
+        description="Vision model that describes image files when document conversion is on.",
+        json_schema_extra=_meta(MODELS),
+    )
     # A local model on CPU can take minutes on a large file; too low a value
     # fails those artifacts with ReadTimeout.
     local_llm_timeout_seconds: float = Field(
@@ -137,6 +145,25 @@ class Settings(BaseModel):
         gt=0,
         description="Seconds to wait for one extraction response.",
         json_schema_extra=_meta(MODELS),
+    )
+    # Off by default: converted text is sent to the extraction model, so the
+    # redaction rules must be agreed before real data goes through it.
+    document_conversion_enabled: bool = Field(
+        default=False,
+        description="Convert Excel, PDF and image files in Git to text for indexing.",
+        json_schema_extra=_meta(DOCUMENTS),
+    )
+    document_max_bytes: int = Field(
+        default=20 * 1024 * 1024,
+        gt=0,
+        description="Largest document or image, in bytes, that is downloaded for conversion.",
+        json_schema_extra=_meta(DOCUMENTS),
+    )
+    spreadsheet_max_rows_per_sheet: int = Field(
+        default=500,
+        ge=1,
+        description="Rows read from each worksheet; the rest of a large sheet is cut off.",
+        json_schema_extra=_meta(DOCUMENTS),
     )
     mcp_jwt_jwks_uri: AnyHttpUrl = Field(
         description="JWKS document that signs MCP bearer tokens.", json_schema_extra=_meta(MCP)

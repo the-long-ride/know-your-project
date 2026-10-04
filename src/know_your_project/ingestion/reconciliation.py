@@ -7,6 +7,7 @@ from typing import Literal
 from know_your_project.domain.artifacts import SourceArtifact
 from know_your_project.domain.environments import Environment
 from know_your_project.domain.ids import ArtifactId, ProjectId, ReleaseId
+from know_your_project.extraction.converters import DocumentConverters
 from know_your_project.extraction.parsers.csproj import is_project_path
 from know_your_project.extraction.parsers.i18n_json import is_translation_json_path
 from know_your_project.extraction.parsers.razor import is_razor_path
@@ -44,12 +45,15 @@ _STRUCTURED_PATHS = (is_resx_path, is_translation_json_path, is_razor_path, is_p
 
 
 def _kind_for_path(
-    path: str, excluded_patterns: Iterable[str] = DEFAULT_EXCLUDED_PATTERNS
+    path: str,
+    excluded_patterns: Iterable[str] = DEFAULT_EXCLUDED_PATTERNS,
+    converted_suffixes: tuple[str, ...] = (),
 ) -> ArtifactKind | None:
     if is_excluded(path, excluded_patterns):
         return None
     lower = path.casefold()
-    if lower.endswith(_DOC_SUFFIXES):
+    # A converter's suffixes are lowercase, and files like Diagram.PNG are common.
+    if lower.endswith(_DOC_SUFFIXES) or lower.endswith(converted_suffixes):
         return "document"
     if lower.endswith(_HTML_SUFFIXES):
         return "html"
@@ -70,8 +74,11 @@ class ReconciliationService:
         release_tag_pattern: re.Pattern[str] | None = None,
         release_limit: int | None = None,
         excluded_patterns: Iterable[str] = DEFAULT_EXCLUDED_PATTERNS,
+        converters: DocumentConverters | None = None,
     ) -> None:
         self._client = client
+        # None: binary documents stay ignored, as before conversion existed.
+        self._converters = converters
         # Vendored/generated paths never collected (ingestion/exclusions.py);
         # pass (*DEFAULT_EXCLUDED_PATTERNS, *extra) to extend the defaults.
         self._excluded_patterns = tuple(excluded_patterns)
@@ -93,13 +100,25 @@ class ReconciliationService:
         object_id: str | None,
         deleted: bool = False,
     ) -> PendingArtifact | None:
-        kind = _kind_for_path(path, self._excluded_patterns)
+        converters = self._converters
+        kind = _kind_for_path(
+            path,
+            self._excluded_patterns,
+            converters.suffixes if converters is not None else (),
+        )
         if kind is None:
             return None
         artifact_kind: ArtifactKind = kind
+        convert = converters is not None and converters.supports(path)
 
         async def load() -> SourceArtifact:
-            content = "" if deleted else await self._client.file_text(repository, path, revision)
+            if deleted:
+                content = ""
+            elif convert and converters is not None:
+                data = await self._client.file_bytes(repository, path, revision)
+                content = await converters.convert(data, path)
+            else:
+                content = await self._client.file_text(repository, path, revision)
             return SourceArtifact(
                 project_id=ProjectId(project),
                 artifact_id=ArtifactId(f"git:{repository}:{path}"),

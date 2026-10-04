@@ -8,8 +8,21 @@ from know_your_project.ingestion.models import ChangedFile, GitFile, GitRef
 _DIFF_PAGE_SIZE = 1000
 _COMMENT_PAGE_SIZE = 200
 
+
+class DocumentTooLargeError(ValueError):
+    """A file is larger than the download cap, so it is not fetched in full."""
+
+
 class AzureDevOpsClient:
-    def __init__(self, *, base_url: str, project: str, token: str) -> None:
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        project: str,
+        token: str,
+        max_download_bytes: int = 20 * 1024 * 1024,
+    ) -> None:
+        self._max_download_bytes = max_download_bytes
         self._root = f"{base_url.rstrip('/')}/{project}/_apis"
         encoded = base64.b64encode(f":{token}".encode()).decode()
         self._client = httpx.AsyncClient(
@@ -111,6 +124,38 @@ class AzureDevOpsClient:
         )
         response.raise_for_status()
         return response.text
+
+    async def file_bytes(self, repository: str, path: str, version: str) -> bytes:
+        """Raw bytes of a file, for binary formats that file_text would mangle."""
+        async with self._client.stream(
+            "GET",
+            f"{self._root}/git/repositories/{repository}/items",
+            params={
+                "path": path,
+                "versionDescriptor.version": version,
+                "versionDescriptor.versionType": "commit",
+                "includeContent": "true",
+                # The raw body, not the GitItem JSON envelope (see file_text).
+                "$format": "octetStream",
+                "api-version": "7.1",
+            },
+        ) as response:
+            response.raise_for_status()
+            # Checked before reading anything, so an oversized file costs no
+            # download; the running total below covers a missing or wrong header.
+            declared = response.headers.get("Content-Length", "")
+            if declared.isdigit() and int(declared) > self._max_download_bytes:
+                raise DocumentTooLargeError(
+                    f"{path} is {declared} bytes, over the {self._max_download_bytes} byte limit"
+                )
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                if len(body) > self._max_download_bytes:
+                    raise DocumentTooLargeError(
+                        f"{path} is over the {self._max_download_bytes} byte limit"
+                    )
+            return bytes(body)
 
     async def list_files(self, repository: str, version: str) -> list[GitFile]:
         body = await self._get_json(

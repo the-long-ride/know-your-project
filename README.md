@@ -172,10 +172,29 @@ Repository synchronization currently recognizes:
 - **UI templates** (Angular `.component.html` and Razor `.cshtml`): deterministic, no LLM. Each label or translation key a screen shows becomes a fact with its position: element kind, enclosing form/dialog/card/table, and nearest heading. A link fact from the key back to the screen joins the two, so "where is the *Send faktura* button?" connects the translated text to its screen.
 - **Project files** (`.csproj`): deterministic, no LLM. Target frameworks, package references with versions, project references.
 - **Azure DevOps work items**: PBIs, user stories, bugs, and configured work-item types, routed through the same semantic extraction pipeline.
+- **Excel, PDF and images** (`.xlsx`, `.pdf`, `.png`, `.jpg`): converted to text first, only when enabled. See [Documents, spreadsheets and images](#documents-spreadsheets-and-images).
 
 Vendored and generated files are never downloaded or indexed: `node_modules/`, `wwwroot/lib/`, `bin/`, `obj/`, `dist/`, `*.min.js`, `*.map`, `*.designer.cs`, lock files and similar (full list in [exclusions.py](src/know_your_project/ingestion/exclusions.py)). Add your own with the `index_exclude_patterns` setting. `.scss`, `.css` and `.al` are not indexed.
 
 Source is deterministically parsed before the local LLM receives bounded internal context. Source-extension matching is case-insensitive. HTML is converted to screen/action/field semantics rather than exposed as markup through MCP.
+
+## Documents, spreadsheets and images
+
+Off by default. Turn on `document_conversion_enabled` (group Documents in the settings UI or `kyp settings set document_conversion_enabled true`) and Git sync also reads these binary files, converts each to text, and sends the text through the same extraction pipeline as Markdown:
+
+- **Excel** (`.xlsx`): every worksheet as a Markdown table. Large sheets are cut at 500 rows each by default (`spreadsheet_max_rows_per_sheet`).
+- **PDF** (`.pdf`): the text layer, page by page. Only the first 200 pages are read. Docling OCR for scanned PDFs needs the `documents` extra; without it a scanned PDF yields a note that it has no extractable text.
+- **Images** (`.png`, `.jpg`, `.jpeg`): described by a local vision model (`local_vision_model`, default `qwen2.5vl:7b`).
+
+Files larger than `document_max_bytes` (20 MiB by default) are not downloaded in full and fail with a clear error instead. Suffixes match case-insensitively, so `Diagram.PNG` counts.
+
+Setup:
+
+1. Install the libraries: `uv sync --extra documents` locally, or build the image with `docker build --build-arg KYP_EXTRAS=documents .`. The extra includes Docling, which brings torch and makes the image several GB. A library that is missing is skipped with a `document_converter_unavailable` audit event, and its files stay ignored.
+2. Pull a vision model: `ollama pull qwen2.5vl:7b` (or the smaller `granite3.2-vision:2b`, then set `local_vision_model`).
+3. Set `document_conversion_enabled` to `true`.
+
+Converted text is passed through redaction before extraction (see [redaction.py](src/know_your_project/extraction/converters/redaction.py)), but the rules must be agreed with the AI team before enabling this on real data. Spreadsheets and screenshots routinely hold personal and commercial data.
 
 ## Release and reconciliation semantics
 
@@ -272,7 +291,7 @@ uv run kyp serve
 docker compose up --build
 ```
 
-The application image installs from the committed `uv.lock` with `uv sync --frozen`, so builds are reproducible. Run `uv lock` and commit the result after changing `pyproject.toml` dependencies.
+The application image installs from the committed `uv.lock` with `uv sync --frozen`, so builds are reproducible. Run `uv lock` and commit the result after changing `pyproject.toml` dependencies. Add `--build-arg KYP_EXTRAS=documents` to include the Excel, PDF and image converters (several GB because of Docling).
 
 ## Verification
 

@@ -7,6 +7,7 @@ from typing import Any, cast
 from graphiti_core import Graphiti
 from mcp.server import MCPServer
 
+from know_your_project.extraction.converters import DocumentConverters, default_converters
 from know_your_project.extraction.llm import LocalKnowledgeExtractor
 from know_your_project.extraction.parsers import default_parsers
 from know_your_project.extraction.service import ExtractionService
@@ -38,6 +39,7 @@ class Runtime:
     reconciliation: ReconciliationService
     azure: AzureDevOpsClient
     extractor: LocalKnowledgeExtractor
+    converters: DocumentConverters | None
     token_verifier: JwksJwtVerifier
     revisions: ReleaseQueryService
 
@@ -82,6 +84,18 @@ async def build_runtime(settings: Settings, state_path: Path) -> Runtime:
         base_url=str(settings.azdo_organization),
         project=settings.azdo_project,
         token=settings.azdo_token,
+        max_download_bytes=settings.document_max_bytes,
+    )
+    converters = (
+        default_converters(
+            base_url=str(settings.local_llm_base_url),
+            api_key=settings.local_llm_api_key,
+            vision_model=settings.local_vision_model,
+            timeout_seconds=settings.local_llm_timeout_seconds,
+            max_rows_per_sheet=settings.spreadsheet_max_rows_per_sheet,
+        )
+        if settings.document_conversion_enabled
+        else None
     )
     environments = settings.environments
     reconciliation = ReconciliationService(
@@ -93,6 +107,7 @@ async def build_runtime(settings: Settings, state_path: Path) -> Runtime:
         release_tag_pattern=settings.release_tag_pattern,
         release_limit=settings.azdo_release_limit,
         excluded_patterns=(*DEFAULT_EXCLUDED_PATTERNS, *settings.exclude_patterns),
+        converters=converters,
     )
     revisions = ReleaseQueryService(repository, revision_store, environments)
     authorization = AuthorizationService()
@@ -126,6 +141,7 @@ async def build_runtime(settings: Settings, state_path: Path) -> Runtime:
         reconciliation=reconciliation,
         azure=azure,
         extractor=extractor,
+        converters=converters,
         token_verifier=token_verifier,
         revisions=revisions,
     )
@@ -146,6 +162,8 @@ async def reconcile_once(runtime: Runtime, settings: Settings) -> None:
 
 async def close_runtime(runtime: Runtime) -> None:
     await runtime.extractor.aclose()
+    if runtime.converters is not None:
+        await runtime.converters.aclose()
     await runtime.azure.aclose()
     await runtime.token_verifier.aclose()
     close_graphiti = cast(Callable[[], Awaitable[None]], runtime.graphiti.close)

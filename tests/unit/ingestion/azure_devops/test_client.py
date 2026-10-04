@@ -1,8 +1,12 @@
 import httpx
+import pytest
 import respx
 
 from know_your_project.ingestion.azure_devops import client as client_module
-from know_your_project.ingestion.azure_devops.client import AzureDevOpsClient
+from know_your_project.ingestion.azure_devops.client import (
+    AzureDevOpsClient,
+    DocumentTooLargeError,
+)
 
 
 @respx.mock
@@ -82,6 +86,56 @@ async def test_file_text_requests_commit_version_type_and_text_format() -> None:
     assert sent["versionDescriptor.versionType"] == "commit"
     assert sent["$format"] == "text"
     assert sent["includeContent"] == "true"
+
+
+@respx.mock
+async def test_file_bytes_requests_octet_stream() -> None:
+    route = respx.get(
+        "https://dev.azure.com/acme/P/_apis/git/repositories/r/items"
+    ).mock(return_value=httpx.Response(200, content=b"\x89PNG"))
+    client = AzureDevOpsClient(base_url="https://dev.azure.com/acme", project="P", token="t")
+
+    data = await client.file_bytes("r", "/img/a.png", "a" * 40)
+    await client.aclose()
+
+    assert data == b"\x89PNG"
+    sent = route.calls.last.request.url.params
+    assert sent["$format"] == "octetStream"
+    assert sent["path"] == "/img/a.png"
+    assert sent["versionDescriptor.version"] == "a" * 40
+    assert sent["versionDescriptor.versionType"] == "commit"
+    assert sent["includeContent"] == "true"
+
+
+@respx.mock
+async def test_file_bytes_rejects_oversized_content() -> None:
+    async def body():  # streamed, so there is no Content-Length to reject early
+        yield b"0123456789"
+
+    respx.get("https://dev.azure.com/acme/P/_apis/git/repositories/r/items").mock(
+        return_value=httpx.Response(200, content=body())
+    )
+    client = AzureDevOpsClient(
+        base_url="https://dev.azure.com/acme", project="P", token="t", max_download_bytes=4
+    )
+
+    with pytest.raises(DocumentTooLargeError):
+        await client.file_bytes("r", "/big.xlsx", "a" * 40)
+    await client.aclose()
+
+
+@respx.mock
+async def test_file_bytes_rejects_oversized_content_length_before_reading() -> None:
+    respx.get("https://dev.azure.com/acme/P/_apis/git/repositories/r/items").mock(
+        return_value=httpx.Response(200, content=b"0123456789", headers={"Content-Length": "10"})
+    )
+    client = AzureDevOpsClient(
+        base_url="https://dev.azure.com/acme", project="P", token="t", max_download_bytes=4
+    )
+
+    with pytest.raises(DocumentTooLargeError):
+        await client.file_bytes("r", "/big.xlsx", "a" * 40)
+    await client.aclose()
 
 
 async def test_client_reuses_one_http_transport(monkeypatch) -> None:

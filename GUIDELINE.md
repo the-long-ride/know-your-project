@@ -104,6 +104,10 @@ The key never leaves your machine and is not a real trust anchor, so never point
 - `local_llm_model`: `granite4.2:3b`
 - `local_embedding_model`: `granite-embedding:30m`
 - `local_llm_timeout_seconds`: `300`, per extraction request. Raise it if files fail with `ReadTimeout`.
+- `local_vision_model`: `qwen2.5vl:7b`. Only used when `document_conversion_enabled` is on.
+- `document_conversion_enabled`: `false`. Turns on Excel, PDF and image conversion (see "Optional: documents, spreadsheets and images").
+- `document_max_bytes`: `20971520` (20 MiB). Larger files are not downloaded.
+- `spreadsheet_max_rows_per_sheet`: `500`.
 - `azdo_repositories`: empty, which disables Git sync. Set it to comma-separated repo IDs or names to enable it.
 - `azdo_environments`: `PROD:refs/heads/main:release`, a single production environment (see below). Use your real default branch, e.g. `refs/heads/master`.
 - `azdo_release_tag_pattern`: `refs/tags/v?\d+(\.\d+){1,2}`. It matches final version tags only (`1.01`, `3.244.0`), not `-alpha`/`-beta`/`-rc` builds or sprint/feature tags.
@@ -158,6 +162,18 @@ ollama pull granite-embedding:30m
 ```
 
 These are already the defaults, so no settings need changing. `gpt-oss:20b` and `nomic-embed-text` are valid heavier alternatives if you have the hardware; set `local_llm_model` and `local_embedding_model` to switch.
+
+### Optional: documents, spreadsheets and images
+
+Git sync can also read Excel (`.xlsx`), PDF and image (`.png`, `.jpg`) files, but only when you turn it on. Skip this unless you need it.
+
+1. Install the extra libraries: `uv sync --extra documents`. For Docker, build with `docker build --build-arg KYP_EXTRAS=documents .`; Docling pulls torch, so the image grows by several GB. Docling is what OCRs scanned PDFs; without it, only PDFs with a text layer yield text.
+2. Pull a vision model for images: `ollama pull qwen2.5vl:7b`, or the smaller `ollama pull granite3.2-vision:2b` (then set `local_vision_model` to match).
+3. Set `document_conversion_enabled` to `true`.
+
+Limits, all adjustable in the Documents group: spreadsheets are cut at 500 rows per sheet (`spreadsheet_max_rows_per_sheet`), PDFs at their first 200 pages, and files over 20 MiB (`document_max_bytes`) are not downloaded.
+
+Agree the redaction rules with the AI team before enabling this on real data: spreadsheets and screenshots often contain personal or commercial information.
 
 ## 5. Run the test suite
 
@@ -328,7 +344,7 @@ This builds the app image and starts `neo4j` and `app`. The image installs from 
 
 Settings and state persist in the `app-data` volume. A container has no OS keyring, so the settings key is stored as a file in that same volume. Protect the volume like the secrets themselves.
 
-Re-run `uv lock` and commit the result whenever you change dependencies in `pyproject.toml`.
+Re-run `uv lock` and commit the result whenever you change dependencies in `pyproject.toml`. To include document conversion, build with `--build-arg KYP_EXTRAS=documents` (several GB, because of Docling).
 
 ## Getting a bearer token for local testing
 

@@ -2,7 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from know_your_project.infrastructure.logging import audit
-from know_your_project.settings import Settings
+from know_your_project.settings import Settings, setting_fields
 
 _VALID_KWARGS: dict[str, object] = {
     "azdo_organization": "https://dev.azure.com/acme",
@@ -163,3 +163,27 @@ def test_release_limit_must_be_positive() -> None:
 def test_invalid_release_pattern_is_rejected() -> None:
     with pytest.raises(ValidationError):
         Settings(**{**_VALID_KWARGS, "azdo_release_tag_pattern": "refs/tags/("})  # type: ignore[arg-type]
+
+
+def test_document_settings_defaults() -> None:
+    settings = Settings(**_VALID_KWARGS)  # type: ignore[arg-type]
+    assert settings.document_conversion_enabled is False
+    assert settings.local_vision_model == "qwen2.5vl:7b"
+    assert settings.document_max_bytes == 20 * 1024 * 1024
+    assert settings.spreadsheet_max_rows_per_sheet == 500
+
+
+def test_document_settings_are_grouped_for_the_settings_ui() -> None:
+    groups = {field.name: field.group for field in setting_fields()}
+    assert groups["document_conversion_enabled"] == "Documents"
+    assert groups["document_max_bytes"] == "Documents"
+    assert groups["spreadsheet_max_rows_per_sheet"] == "Documents"
+    assert groups["local_vision_model"] == "Local models"
+
+
+@pytest.mark.parametrize(
+    ("name", "value"), [("document_max_bytes", 0), ("spreadsheet_max_rows_per_sheet", 0)]
+)
+def test_document_limits_must_be_positive(name: str, value: int) -> None:
+    with pytest.raises(ValidationError):
+        Settings(**{**_VALID_KWARGS, name: value})  # type: ignore[arg-type]

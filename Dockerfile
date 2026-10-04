@@ -5,7 +5,10 @@ RUN pip install --no-cache-dir uv \
     && useradd --create-home --uid 1000 appuser
 
 COPY --chown=appuser:appuser . .
-RUN uv sync --no-dev --frozen \
+# Optional extras, e.g. `--build-arg KYP_EXTRAS=documents` for Excel, PDF and image
+# conversion. The documents extra pulls Docling and with it torch, several GB.
+ARG KYP_EXTRAS=""
+RUN uv sync --no-dev --frozen ${KYP_EXTRAS:+--extra ${KYP_EXTRAS}} \
     && mkdir -p /app/data && chown appuser:appuser /app/data
 
 USER appuser

@@ -1,7 +1,9 @@
+import importlib.util
 from collections.abc import Sequence
 from typing import Protocol
 
 from know_your_project.extraction.converters.redaction import redact
+from know_your_project.infrastructure.logging import audit
 
 
 class DocumentConversionError(Exception):
@@ -9,7 +11,9 @@ class DocumentConversionError(Exception):
 
 
 class DocumentConverter(Protocol):
-    suffixes: tuple[str, ...]  # lowercase, with the leading dot
+    # Read-only so a converter can declare a narrower tuple type, e.g. tuple[str].
+    @property
+    def suffixes(self) -> tuple[str, ...]: ...  # lowercase, with the leading dot
 
     async def convert(self, data: bytes, name: str) -> str: ...
 
@@ -48,4 +52,60 @@ class DocumentConverters:
         return None
 
 
-__all__ = ["DocumentConversionError", "DocumentConverter", "DocumentConverters", "redact"]
+def _installed(*modules: str) -> bool:
+    return any(importlib.util.find_spec(module) is not None for module in modules)
+
+
+def default_converters(
+    *,
+    base_url: str,
+    api_key: str,
+    vision_model: str,
+    timeout_seconds: float,
+    max_rows_per_sheet: int,
+) -> DocumentConverters:
+    """Every converter whose library is installed.
+
+    The libraries live in the optional `documents` extra, so one that is missing
+    is skipped and reported, and its files stay ignored as before, rather than
+    failing startup.
+    """
+    # Imported here: each converter module imports this package for
+    # DocumentConversionError, so a top-level import would be circular.
+    from know_your_project.extraction.converters.image import ImageConverter
+    from know_your_project.extraction.converters.pdf import PdfConverter, docling_available
+    from know_your_project.extraction.converters.spreadsheet import SpreadsheetConverter
+
+    converters: list[DocumentConverter] = []
+    if _installed("openpyxl"):
+        converters.append(SpreadsheetConverter(max_rows_per_sheet=max_rows_per_sheet))
+    else:
+        _audit_unavailable(SpreadsheetConverter.suffixes)
+    # pypdf alone is enough for text PDFs; Docling adds OCR for scanned ones.
+    if _installed("docling", "pypdf"):
+        converters.append(PdfConverter(use_docling=docling_available()))
+    else:
+        _audit_unavailable(PdfConverter.suffixes)
+    converters.append(
+        ImageConverter(
+            base_url=base_url,
+            api_key=api_key,
+            model=vision_model,
+            timeout_seconds=timeout_seconds,
+        )
+    )
+    return DocumentConverters(converters)
+
+
+def _audit_unavailable(suffixes: tuple[str, ...]) -> None:
+    for suffix in suffixes:
+        audit("document_converter_unavailable", suffix=suffix)
+
+
+__all__ = [
+    "DocumentConversionError",
+    "DocumentConverter",
+    "DocumentConverters",
+    "default_converters",
+    "redact",
+]
