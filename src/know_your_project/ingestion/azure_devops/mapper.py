@@ -9,13 +9,13 @@ from bs4 import BeautifulSoup
 from know_your_project.domain.artifacts import SourceArtifact
 from know_your_project.domain.ids import ArtifactId, ProjectId
 from know_your_project.extraction.converters import redact
+from know_your_project.ingestion.azure_devops.attachment_ids import attachment_guid
 
 _BLOCK_TAGS = (
     "p", "div", "li", "ul", "ol", "tr", "table", "blockquote", "pre",
     "h1", "h2", "h3", "h4", "h5", "h6",
 )
 _FAILED_PLACEHOLDER = "(attachment could not be converted)"
-_ATTACHMENT_PATH = "/_apis/wit/attachments/"
 _DEFAULT_IMAGE_NAME = "image.png"
 
 
@@ -65,13 +65,6 @@ def html_to_text(html: str) -> str:
     return "\n".join(kept).strip()
 
 
-def _attachment_id(url: str) -> str:
-    path = urlsplit(url).path
-    if _ATTACHMENT_PATH not in path:
-        return ""
-    return path.split(_ATTACHMENT_PATH, 1)[1].strip("/").rsplit("/", 1)[-1]
-
-
 def _single_line(name: str) -> str:
     # The name becomes a heading in the artifact; a newline in it could forge sections.
     return " ".join(name.split())
@@ -86,7 +79,7 @@ def embedded_attachments(html: str) -> list[AttachmentRef]:
     refs: list[AttachmentRef] = []
     for img in BeautifulSoup(html, "lxml").find_all("img"):
         src = str(img.get("src") or "")
-        attachment_id = _attachment_id(src)
+        attachment_id = attachment_guid(src)
         if not attachment_id:
             continue
         file_name = parse_qs(urlsplit(src).query).get("fileName", [""])[0]
@@ -103,7 +96,7 @@ def attached_files(payload: dict[str, Any]) -> list[AttachmentRef]:
         if relation.get("rel") != "AttachedFile":
             continue
         url = str(relation.get("url") or "")
-        attachment_id = _attachment_id(url)
+        attachment_id = attachment_guid(url)
         if not attachment_id:
             continue
         name = _single_line(str((relation.get("attributes") or {}).get("name") or ""))

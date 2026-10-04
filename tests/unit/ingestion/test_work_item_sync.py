@@ -2,12 +2,14 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+import respx
 
 from know_your_project.domain.ids import ProjectId
 from know_your_project.extraction.converters import DocumentConversionError
 from know_your_project.extraction.llm import ModelServerUnavailableError
 from know_your_project.infrastructure.logging import add_audit_listener, remove_audit_listener
 from know_your_project.ingestion.azure_devops.client import (
+    AzureDevOpsClient,
     DocumentTooLargeError,
     ForeignAttachmentError,
 )
@@ -158,14 +160,21 @@ async def test_work_item_hook_routes_update_and_delete() -> None:
 _ATTACHMENTS = "https://dev.azure.com/acme/P/_apis/wit/attachments"
 
 
+def _guid(n: int) -> str:
+    return f"00000000-0000-4000-8000-{n:012d}"
+
+
+_IMG1, _FILE1, _FILE2, _SAME = _guid(1), _guid(2), _guid(3), _guid(4)
+
+
 def _attachment_payload() -> dict:
     payload = work_item_payload()
     payload["fields"]["System.Description"] = (
-        f'<p>Flow</p><img src="{_ATTACHMENTS}/img1?fileName=flow.png">'
+        f'<p>Flow</p><img src="{_ATTACHMENTS}/{_IMG1}?fileName=flow.png">'
     )
     payload["relations"] = [
-        {"rel": "AttachedFile", "url": f"{_ATTACHMENTS}/file1", "attributes": {"name": "budget.xlsx"}},
-        {"rel": "AttachedFile", "url": f"{_ATTACHMENTS}/file2", "attributes": {"name": "notes.docx"}},
+        {"rel": "AttachedFile", "url": f"{_ATTACHMENTS}/{_FILE1}", "attributes": {"name": "budget.xlsx"}},
+        {"rel": "AttachedFile", "url": f"{_ATTACHMENTS}/{_FILE2}", "attributes": {"name": "notes.docx"}},
     ]
     return payload
 
@@ -214,16 +223,16 @@ async def test_attachments_and_images_are_converted_into_sections() -> None:
     # notes.docx has no converter, so it is neither downloaded nor listed.
     assert "notes.docx" not in artifact.content
     assert [c.args[0] for c in client.attachment_bytes.await_args_list] == [
-        f"{_ATTACHMENTS}/img1?fileName=flow.png",
-        f"{_ATTACHMENTS}/file1",
+        f"{_ATTACHMENTS}/{_IMG1}?fileName=flow.png",
+        f"{_ATTACHMENTS}/{_FILE1}",
     ]
     cached = {c.args[1]: c.args[2] for c in checkpoints.set_converted_attachment.await_args_list}
-    assert cached == {"img1": "text of flow.png", "file1": "text of budget.xlsx"}
+    assert cached == {_IMG1: "text of flow.png", _FILE1: "text of budget.xlsx"}
 
 
 async def test_cached_attachment_is_not_downloaded_again() -> None:
     service, client, checkpoints, _ = _attachment_service(
-        _attachment_payload(), cached={"img1": "cached image", "file1": "cached sheet"}
+        _attachment_payload(), cached={_IMG1: "cached image", _FILE1: "cached sheet"}
     )
 
     artifact = await service.sync_work_item("payments", 42)
@@ -237,12 +246,12 @@ async def test_cached_attachment_is_not_downloaded_again() -> None:
 
 async def test_attachment_shared_by_description_and_relation_is_converted_once() -> None:
     payload = work_item_payload()
-    payload["fields"]["System.Description"] = f'<img src="{_ATTACHMENTS}/same?fileName=flow.png">'
+    payload["fields"]["System.Description"] = f'<img src="{_ATTACHMENTS}/{_SAME}?fileName=flow.png">'
     payload["fields"]["Microsoft.VSTS.Common.AcceptanceCriteria"] = (
-        f'<img src="{_ATTACHMENTS}/same?fileName=flow.png">'
+        f'<img src="{_ATTACHMENTS}/{_SAME}?fileName=flow.png">'
     )
     payload["relations"] = [
-        {"rel": "AttachedFile", "url": f"{_ATTACHMENTS}/same", "attributes": {"name": "flow.png"}},
+        {"rel": "AttachedFile", "url": f"{_ATTACHMENTS}/{_SAME}", "attributes": {"name": "flow.png"}},
     ]
     service, client, checkpoints, _ = _attachment_service(payload)
 
@@ -276,10 +285,10 @@ async def test_failed_attachment_does_not_fail_work_item(error: Exception, audit
     pipeline.persist_project_artifact.assert_awaited_once()
     checkpoints.set.assert_awaited_once_with("payments", "__work_items__", "42", "7")
     # Only the success is cached, so the failure is retried on the next revision.
-    assert [c.args[1] for c in checkpoints.set_converted_attachment.await_args_list] == ["img1"]
+    assert [c.args[1] for c in checkpoints.set_converted_attachment.await_args_list] == [_IMG1]
     assert (
         "attachment_conversion_failed",
-        {"attachment_id": "file1", "error_type": type(error).__name__},
+        {"attachment_id": _FILE1, "error_type": type(error).__name__},
     ) in audit_events
 
 
@@ -306,7 +315,7 @@ async def test_foreign_embedded_image_is_skipped(audit_events: list) -> None:
     assert "### budget.xlsx\ntext of budget.xlsx" in artifact.content
     pipeline.persist_project_artifact.assert_awaited_once()
     checkpoints.set.assert_awaited_once()
-    assert ("attachment_skipped_foreign_host", {"attachment_id": "img1"}) in audit_events
+    assert ("attachment_skipped_foreign_host", {"attachment_id": _IMG1}) in audit_events
 
 
 async def test_model_server_outage_stops_the_sync_so_a_rerun_resumes() -> None:
@@ -342,10 +351,10 @@ async def test_attachments_ignored_when_conversion_disabled() -> None:
 async def test_attachments_per_work_item_are_capped_with_images_first(audit_events: list) -> None:
     payload = work_item_payload()
     payload["fields"]["System.Description"] = "".join(
-        f'<img src="{_ATTACHMENTS}/img{n}?fileName=i{n}.png">' for n in range(3)
+        f'<img src="{_ATTACHMENTS}/{_guid(10 + n)}?fileName=i{n}.png">' for n in range(3)
     )
     payload["relations"] = [
-        {"rel": "AttachedFile", "url": f"{_ATTACHMENTS}/f{n}", "attributes": {"name": f"f{n}.pdf"}}
+        {"rel": "AttachedFile", "url": f"{_ATTACHMENTS}/{_guid(100 + n)}", "attributes": {"name": f"f{n}.pdf"}}
         for n in range(20)
     ]
     service, client, _, _ = _attachment_service(payload)
@@ -386,3 +395,27 @@ async def test_comment_network_failure_still_propagates() -> None:
 
     checkpoints.set.assert_not_awaited()
 
+
+
+@respx.mock
+async def test_sign_in_page_instead_of_an_attachment_is_not_converted_or_cached() -> None:
+    # A 203 is what a sign-in page looks like to a client that follows 2xx as success.
+    respx.get(f"{_ATTACHMENTS}/{_IMG1}").mock(
+        return_value=httpx.Response(203, content=b"<html>Sign in</html>")
+    )
+    respx.get(f"{_ATTACHMENTS}/{_FILE1}").mock(return_value=httpx.Response(200, content=b"xlsx"))
+    service, _, checkpoints, _ = _attachment_service(_attachment_payload())
+    real_client = AzureDevOpsClient(
+        base_url="https://dev.azure.com/acme", project="P", token="t"
+    )
+    real_client.get_work_item = AsyncMock(return_value=_attachment_payload())  # type: ignore[method-assign]
+    real_client.work_item_comments = AsyncMock(return_value=[])  # type: ignore[method-assign]
+    service._client = real_client
+
+    artifact = await service.sync_work_item("payments", 42)
+    await real_client.aclose()
+
+    assert artifact is not None
+    assert "### flow.png\n(attachment could not be converted)" in artifact.content
+    assert "### budget.xlsx\ntext of budget.xlsx" in artifact.content
+    assert [c.args[1] for c in checkpoints.set_converted_attachment.await_args_list] == [_FILE1]

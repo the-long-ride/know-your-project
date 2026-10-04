@@ -254,61 +254,61 @@ async def test_work_item_comments_pages_and_skips_deleted() -> None:
 
 
 _ORG = "https://dev.azure.com/acme"
+_GUID = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+_PATH = f"/acme/P/_apis/wit/attachments/{_GUID}"
+_URL = f"https://dev.azure.com{_PATH}"
 
 
 @respx.mock
-async def test_attachment_bytes_downloads_from_org_host() -> None:
-    route = respx.get("https://dev.azure.com/acme/P/_apis/wit/attachments/abc").mock(
-        return_value=httpx.Response(200, content=b"\x89PNG")
-    )
+async def test_attachment_bytes_downloads_from_the_configured_root() -> None:
+    route = respx.get(_URL).mock(return_value=httpx.Response(200, content=b"\x89PNG"))
     client = AzureDevOpsClient(base_url=_ORG, project="P", token="t")
 
-    data = await client.attachment_bytes(
-        "https://dev.azure.com/acme/P/_apis/wit/attachments/abc?fileName=flow.png"
-    )
+    data = await client.attachment_bytes(f"{_URL}?fileName=flow.png&download=true")
     await client.aclose()
 
     assert data == b"\x89PNG"
-    assert route.calls.last.request.url.params["fileName"] == "flow.png"
-    assert route.calls.last.request.headers["Authorization"].startswith("Basic ")
+    request = route.calls.last.request
+    # Built from the client's own root, not from the URL found in the work item:
+    # only the file name is taken over, and the api-version is added.
+    assert str(request.url) == f"{_URL}?fileName=flow.png&api-version=7.1"
+    assert request.headers["Authorization"].startswith("Basic ")
 
 
 @respx.mock
-async def test_attachment_bytes_allows_case_differences_and_explicit_default_port() -> None:
-    route = respx.get("https://dev.azure.com/acme/P/_apis/wit/attachments/abc").mock(
-        return_value=httpx.Response(200, content=b"ok")
-    )
+async def test_attachment_bytes_uses_the_lowercase_guid_whatever_the_url_says() -> None:
+    route = respx.get(_URL).mock(return_value=httpx.Response(200, content=b"ok"))
     client = AzureDevOpsClient(base_url=_ORG, project="P", token="t")
 
     data = await client.attachment_bytes(
-        "HTTPS://DEV.Azure.COM:443/acme/P/_apis/wit/attachments/abc"
+        f"HTTPS://DEV.Azure.COM:443/ACME/other-project/_apis/wit/attachments/{_GUID.upper()}/"
     )
     await client.aclose()
 
     assert data == b"ok"
-    assert route.called
+    assert route.calls.last.request.url.path == _PATH
 
 
 @respx.mock
 @pytest.mark.parametrize(
     "url",
     [
-        "https://evil.example/_apis/wit/attachments/1",
+        f"https://evil.example/_apis/wit/attachments/{_GUID}",
         # Look-alike hosts: a prefix match or a "contains" check would accept these.
-        "https://dev.azure.com.evil.example/acme/_apis/wit/attachments/1",
-        "https://evildev.azure.com/acme/_apis/wit/attachments/1",
+        f"https://dev.azure.com.evil.example/acme/_apis/wit/attachments/{_GUID}",
+        f"https://evildev.azure.com/acme/_apis/wit/attachments/{_GUID}",
         # Userinfo tricks: the part before "@" is not the host that gets the request.
-        "https://dev.azure.com@evil.example/acme/_apis/wit/attachments/1",
-        "https://dev.azure.com:secret@evil.example/acme/_apis/wit/attachments/1",
-        "https://evil.example@dev.azure.com/acme/_apis/wit/attachments/1",
-        "https://dev.azure.com\\@evil.example/acme/_apis/wit/attachments/1",
+        f"https://dev.azure.com@evil.example/acme/_apis/wit/attachments/{_GUID}",
+        f"https://dev.azure.com:secret@evil.example/acme/_apis/wit/attachments/{_GUID}",
+        f"https://evil.example@dev.azure.com/acme/_apis/wit/attachments/{_GUID}",
+        f"https://dev.azure.com\\@evil.example/acme/_apis/wit/attachments/{_GUID}",
         # Same host on another port is another service.
-        "https://dev.azure.com:8443/acme/_apis/wit/attachments/1",
-        "https://dev.azure.com:notaport/acme/_apis/wit/attachments/1",
+        f"https://dev.azure.com:8443/acme/_apis/wit/attachments/{_GUID}",
+        f"https://dev.azure.com:notaport/acme/_apis/wit/attachments/{_GUID}",
         # Not absolute, or not a URL at all.
-        "/acme/_apis/wit/attachments/1",
-        "//evil.example/_apis/wit/attachments/1",
-        "evil.example/_apis/wit/attachments/1",
+        f"/acme/_apis/wit/attachments/{_GUID}",
+        f"//evil.example/_apis/wit/attachments/{_GUID}",
+        f"evil.example/_apis/wit/attachments/{_GUID}",
         "",
     ],
 )
@@ -328,8 +328,8 @@ async def test_attachment_bytes_refuses_foreign_host(url: str) -> None:
 @pytest.mark.parametrize(
     "url",
     [
-        "http://dev.azure.com/acme/P/_apis/wit/attachments/1",
-        "ftp://dev.azure.com/acme/P/_apis/wit/attachments/1",
+        f"http://dev.azure.com{_PATH}",
+        f"ftp://dev.azure.com{_PATH}",
     ],
 )
 async def test_attachment_bytes_refuses_http(url: str) -> None:
@@ -344,31 +344,102 @@ async def test_attachment_bytes_refuses_http(url: str) -> None:
 
 
 @respx.mock
+@pytest.mark.parametrize(
+    "url",
+    [
+        # httpx normalises "..", so a request sent to this URL would really go to
+        # another project's git items endpoint with the PAT.
+        ("https://dev.azure.com/acme/_apis/wit/attachments/../../../P2/_apis/git/"
+        "repositories/R/items?path=/docs/secret.pdf&fileName=secret.pdf"),
+        ("https://dev.azure.com/acme/_apis/wit/attachments/%2e%2e/%2E%2e/%2e%2e/P2/_apis/git/"
+        "repositories/R/items?path=/docs/secret.pdf&fileName=secret.pdf"),
+        f"https://dev.azure.com/acme/P/_apis/wit/attachments/{_GUID}/../../../../P2/_apis/x",
+        f"https://dev.azure.com/acme/P/./_apis/wit/attachments/{_GUID}",
+        f"https://dev.azure.com/acme/P%2F..%2FP2/_apis/wit/attachments/{_GUID}",
+        f"https://dev.azure.com/acme/P%5C..%5CP2/_apis/wit/attachments/{_GUID}",
+        f"https://dev.azure.com/acme/P\\..\\P2/_apis/wit/attachments/{_GUID}",
+        # Another organisation on the same host.
+        f"https://dev.azure.com/otherorg/_apis/wit/attachments/{_GUID}",
+        f"https://dev.azure.com/acmeevil/P/_apis/wit/attachments/{_GUID}",
+        # Not an attachment id: a path, a short id, or a GUID in a lax format.
+        "https://dev.azure.com/acme/P/_apis/wit/attachments/items",
+        "https://dev.azure.com/acme/P/_apis/wit/attachments/",
+        f"https://dev.azure.com/acme/P/_apis/wit/attachments/{{{_GUID}}}",
+        f"https://dev.azure.com/acme/P/_apis/wit/attachments/{_GUID.replace('-', '')}",
+        f"https://dev.azure.com/acme/P/_apis/wit/attachments/{_GUID}/extra",
+        f"https://dev.azure.com/acme/P/_apis/wit/attachments/{_GUID}%2Fextra",
+        f"https://dev.azure.com/acme/P/_apis/git/repositories/R/items/{_GUID}",
+    ],
+)
+async def test_attachment_bytes_refuses_urls_that_are_not_an_organisation_attachment(
+    url: str,
+) -> None:
+    route = respx.route().mock(return_value=httpx.Response(200, content=b"secret"))
+    client = AzureDevOpsClient(base_url=_ORG, project="P", token="t")
+
+    with pytest.raises(ForeignAttachmentError):
+        await client.attachment_bytes(url)
+    await client.aclose()
+
+    assert not route.called
+
+
+@respx.mock
+async def test_attachment_bytes_accepts_any_path_prefix_when_base_url_has_no_path() -> None:
+    # An on-prem server root has no organisation segment to compare, so only the
+    # host is pinned; the request still goes to the configured root.
+    route = respx.get(f"https://tfs.corp/P/_apis/wit/attachments/{_GUID}").mock(
+        return_value=httpx.Response(200, content=b"ok")
+    )
+    client = AzureDevOpsClient(base_url="https://tfs.corp", project="P", token="t")
+
+    data = await client.attachment_bytes(
+        f"https://tfs.corp/anything/_apis/wit/attachments/{_GUID}"
+    )
+    await client.aclose()
+
+    assert data == b"ok"
+    assert route.called
+
+
+@respx.mock
 async def test_attachment_bytes_does_not_follow_redirects() -> None:
     elsewhere = respx.get("https://evil.example/steal").mock(
         return_value=httpx.Response(200, content=b"secret")
     )
-    respx.get("https://dev.azure.com/acme/P/_apis/wit/attachments/abc").mock(
+    respx.get(_URL).mock(
         return_value=httpx.Response(302, headers={"Location": "https://evil.example/steal"})
     )
     client = AzureDevOpsClient(base_url=_ORG, project="P", token="t")
 
     with pytest.raises(httpx.HTTPStatusError):
-        await client.attachment_bytes("https://dev.azure.com/acme/P/_apis/wit/attachments/abc")
+        await client.attachment_bytes(_URL)
     await client.aclose()
 
     assert not elsewhere.called
 
 
 @respx.mock
+async def test_attachment_bytes_rejects_a_non_200_success_such_as_a_sign_in_page() -> None:
+    respx.get(_URL).mock(
+        return_value=httpx.Response(203, content=b"<html>Sign in</html>")
+    )
+    client = AzureDevOpsClient(base_url=_ORG, project="P", token="t")
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.attachment_bytes(_URL)
+    await client.aclose()
+
+
+@respx.mock
 async def test_attachment_bytes_rejects_oversized_content() -> None:
-    respx.get("https://dev.azure.com/acme/P/_apis/wit/attachments/abc").mock(
+    respx.get(_URL).mock(
         return_value=httpx.Response(200, content=b"0123456789", headers={"Content-Length": "10"})
     )
     client = AzureDevOpsClient(base_url=_ORG, project="P", token="t", max_download_bytes=4)
 
     with pytest.raises(DocumentTooLargeError):
-        await client.attachment_bytes("https://dev.azure.com/acme/P/_apis/wit/attachments/abc")
+        await client.attachment_bytes(_URL)
     await client.aclose()
 
 

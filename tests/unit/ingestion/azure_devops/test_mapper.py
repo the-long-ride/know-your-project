@@ -1,3 +1,5 @@
+import pytest
+
 from know_your_project.domain.ids import ProjectId
 from know_your_project.ingestion.azure_devops.mapper import (
     AttachmentRef,
@@ -87,18 +89,19 @@ def test_multi_paragraph_comment_stays_in_one_bullet() -> None:
     assert "## Comments\n- one\n  two\n- c2" in artifact.content
 
 
-_ORG_ATTACHMENT = "https://dev.azure.com/acme/P/_apis/wit/attachments/abc"
+_GUID = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+_ORG_ATTACHMENT = f"https://dev.azure.com/acme/P/_apis/wit/attachments/{_GUID}"
 
 
 def test_embedded_attachments_reads_org_image_urls() -> None:
     url = f"{_ORG_ATTACHMENT}?fileName=flow.png"
     html = f'<div><img src="{url}" alt="x"> <img src="https://cdn.example/x.png"></div>'
-    assert embedded_attachments(html) == [AttachmentRef("abc", url, "flow.png")]
+    assert embedded_attachments(html) == [AttachmentRef(_GUID, url, "flow.png")]
 
 
 def test_embedded_attachments_defaults_the_name_and_unescapes_the_url() -> None:
     plain = embedded_attachments(f'<img src="{_ORG_ATTACHMENT}">')
-    assert plain == [AttachmentRef("abc", _ORG_ATTACHMENT, "image.png")]
+    assert plain == [AttachmentRef(_GUID, _ORG_ATTACHMENT, "image.png")]
     escaped = embedded_attachments(
         f'<img src="{_ORG_ATTACHMENT}?fileName=a.png&amp;download=true">'
     )
@@ -129,9 +132,41 @@ def test_attached_files_reads_relations() -> None:
             "attributes": {"name": "budget.xlsx"},
         },
     ]}
-    assert attached_files(payload) == [AttachmentRef("abc", _ORG_ATTACHMENT, "budget.xlsx")]
+    assert attached_files(payload) == [AttachmentRef(_GUID, _ORG_ATTACHMENT, "budget.xlsx")]
 
 
 def test_attached_files_tolerates_missing_relations() -> None:
     assert attached_files({"id": 1}) == []
     assert attached_files({"relations": None}) == []
+
+
+def test_attachment_ids_are_lowercased_so_dedup_and_cache_keys_agree() -> None:
+    upper = _ORG_ATTACHMENT.replace(_GUID, _GUID.upper())
+    assert embedded_attachments(f'<img src="{upper}">')[0].attachment_id == _GUID
+    payload = {"relations": [{"rel": "AttachedFile", "url": upper, "attributes": {"name": "a.xlsx"}}]}
+    assert attached_files(payload)[0].attachment_id == _GUID
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # "..": httpx would normalise these into a request to another endpoint.
+        ("https://dev.azure.com/acme/_apis/wit/attachments/../../../P2/_apis/git/"
+        "repositories/R/items?path=/docs/secret.pdf&fileName=secret.pdf"),
+        "https://dev.azure.com/acme/_apis/wit/attachments/%2e%2E/%2e%2e/P2/_apis/git/items",
+        f"{_ORG_ATTACHMENT}/../x",
+        f"https://dev.azure.com/acme/P/%2e/_apis/wit/attachments/{_GUID}",
+        f"https://dev.azure.com/acme/P%2FQ/_apis/wit/attachments/{_GUID}",
+        # Not a canonical GUID.
+        "https://dev.azure.com/acme/P/_apis/wit/attachments/items",
+        f"https://dev.azure.com/acme/P/_apis/wit/attachments/{_GUID.replace('-', '')}",
+        f"https://dev.azure.com/acme/P/_apis/wit/attachments/{{{_GUID}}}",
+        f"https://dev.azure.com/acme/P/_apis/wit/attachments/urn:uuid:{_GUID}",
+        f"{_ORG_ATTACHMENT}/extra",
+        f"{_ORG_ATTACHMENT}%2Fextra",
+    ],
+)
+def test_urls_that_do_not_end_in_an_attachment_guid_are_skipped(url: str) -> None:
+    assert embedded_attachments(f'<img src="{url}">') == []
+    payload = {"relations": [{"rel": "AttachedFile", "url": url, "attributes": {"name": "a.xlsx"}}]}
+    assert attached_files(payload) == []

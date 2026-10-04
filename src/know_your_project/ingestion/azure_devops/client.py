@@ -1,8 +1,14 @@
 import base64
 from typing import Any, cast
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
+from know_your_project.ingestion.azure_devops.attachment_ids import (
+    attachment_guid,
+    path_segments,
+    raw_path,
+)
 from know_your_project.ingestion.models import ChangedFile, GitFile, GitRef
 
 _DIFF_PAGE_SIZE = 1000
@@ -35,6 +41,9 @@ class AzureDevOpsClient:
         org = httpx.URL(base_url)
         self._org_host = org.host.lower()
         self._org_port = _effective_port(org)
+        # The organisation segment(s) of base_url, e.g. ["acme"]; empty for a server
+        # root such as https://tfs.corp, where only the host can be compared.
+        self._org_path = [s.casefold() for s in (path_segments(org.path) or []) if s]
         self._root = f"{base_url.rstrip('/')}/{project}/_apis"
         encoded = base64.b64encode(f":{token}".encode()).decode()
         self._client = httpx.AsyncClient(
@@ -161,18 +170,21 @@ class AzureDevOpsClient:
 
         The URL comes from work-item HTML or relations, i.e. from whoever can edit
         the work item, and the client sends the PAT with every request. So it is
-        checked before anything is sent, not after.
+        checked before anything is sent, and then it is not used at all: only the
+        attachment id (and file name) are taken from it, and the request is built
+        from the client's own root. Otherwise a path such as `attachments/../../x`
+        would reach any other endpoint the PAT can read.
         """
-        target = self._organisation_url(url)
-        # Merged into the URL, not passed as params: params would replace the
-        # query it already has (fileName, ...).
-        return await self._download(
-            target.copy_merge_params({"api-version": "7.1"}), None, label=target.path
-        )
+        guid = self._attachment_guid(url)
+        params = {"api-version": "7.1"}
+        file_name = parse_qs(urlsplit(url).query).get("fileName", [""])[0]
+        if file_name:
+            params = {"fileName": file_name, **params}
+        return await self._download(f"{self._root}/wit/attachments/{guid}", params, label=guid)
 
-    def _organisation_url(self, url: str) -> httpx.URL:
-        # Parsed with httpx, the parser the request is then made with: a second
-        # parser (urllib) can read the same string as a different host, e.g. around
+    def _attachment_guid(self, url: str) -> str:
+        # Parsed with httpx, the parser requests are made with: a second parser
+        # (urllib) can read the same string as a different host, e.g. around
         # backslashes, and that disagreement is the classic way past a host check.
         try:
             parsed = httpx.URL(url)
@@ -191,13 +203,31 @@ class AzureDevOpsClient:
             raise ForeignAttachmentError(
                 f"attachment is not on the organisation host {self._org_host}:{self._org_port}"
             )
-        return parsed
+        # The path is judged as written: httpx has already resolved any ".." in
+        # `parsed`, so the raw string is the only place a traversal is visible.
+        guid = attachment_guid(url)
+        segments = path_segments(raw_path(url) or "")
+        if guid is None or segments is None:
+            raise ForeignAttachmentError("attachment URL does not name a work-item attachment")
+        # Another organisation on the same host (dev.azure.com/otherorg/...).
+        prefix = self._org_path
+        if [s.casefold() for s in segments[: len(prefix)]] != prefix:
+            raise ForeignAttachmentError("attachment is not in the configured organisation")
+        return guid
 
     async def _download(
         self, url: str | httpx.URL, params: dict[str, str] | None, *, label: str
     ) -> bytes:
         async with self._client.stream("GET", url, params=params) as response:
             response.raise_for_status()
+            # Exactly 200: another 2xx (a 203 sign-in page, say) is not the file, and
+            # its body would be converted and cached as if it were.
+            if response.status_code != 200:
+                raise httpx.HTTPStatusError(
+                    f"Unexpected status {response.status_code} for {label}",
+                    request=response.request,
+                    response=response,
+                )
             # Checked before reading anything, so an oversized file costs no
             # download; the running total below covers a missing or wrong header.
             declared = response.headers.get("Content-Length", "")
