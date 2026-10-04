@@ -174,3 +174,25 @@ async def test_changed_files_pages_through_every_change(monkeypatch) -> None:
     assert [c.path for c in changes] == ["/a.cs", "/c.cs", "/d.cs", "/e.cs"]
     sent = [(c.request.url.params["$top"], c.request.url.params["$skip"]) for c in route.calls]
     assert sent == [("2", "0"), ("2", "2"), ("2", "4")]
+
+
+@respx.mock
+async def test_work_item_comments_pages_and_skips_deleted() -> None:
+    url = "https://dev.azure.com/acme/P/_apis/wit/workItems/42/comments"
+    # Registered first: respx matches the first route that fits, so the more
+    # specific continuation route must come before the catch-all first page.
+    respx.get(url, params={"continuationToken": "t2"}).mock(
+        return_value=httpx.Response(200, json={"comments": [{"text": "b"}]})
+    )
+    first = respx.get(url).mock(
+        return_value=httpx.Response(200, json={
+            "comments": [{"text": "a"}, {"text": "x", "isDeleted": True}],
+            "continuationToken": "t2",
+        })
+    )
+    client = AzureDevOpsClient(base_url="https://dev.azure.com/acme", project="P", token="t")
+    comments = await client.work_item_comments(42)
+    await client.aclose()
+
+    assert comments == ["a", "b"]
+    assert first.calls.last.request.url.params["api-version"] == "7.1-preview.4"

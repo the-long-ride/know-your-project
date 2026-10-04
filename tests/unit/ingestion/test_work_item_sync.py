@@ -24,6 +24,7 @@ def work_item_payload(revision: int = 7) -> dict:
 async def test_sync_work_item_persists_new_revision_and_skips_duplicate() -> None:
     client = AsyncMock()
     client.get_work_item.return_value = work_item_payload()
+    client.work_item_comments.return_value = []
     checkpoints = AsyncMock()
     checkpoints.get.side_effect = [None, "7"]
     pipeline = AsyncMock()
@@ -43,6 +44,35 @@ async def test_sync_work_item_persists_new_revision_and_skips_duplicate() -> Non
     pipeline.persist_project_artifact.assert_not_awaited()
 
 
+async def test_sync_work_item_includes_comments() -> None:
+    client = AsyncMock()
+    client.get_work_item.return_value = work_item_payload()
+    client.work_item_comments.return_value = ["<p>Ship it</p>"]
+    checkpoints = AsyncMock()
+    checkpoints.get.return_value = None
+    service = ReconciliationService(
+        client=client, checkpoints=checkpoints, pipeline=AsyncMock(), revision_store=AsyncMock()
+    )
+
+    artifact = await service.sync_work_item("payments", 42)
+
+    assert artifact is not None
+    assert "- Ship it" in artifact.content
+
+
+async def test_sync_work_item_skips_comment_fetch_when_revision_unchanged() -> None:
+    client = AsyncMock()
+    client.get_work_item.return_value = work_item_payload()
+    checkpoints = AsyncMock()
+    checkpoints.get.return_value = "7"
+    service = ReconciliationService(
+        client=client, checkpoints=checkpoints, pipeline=AsyncMock(), revision_store=AsyncMock()
+    )
+
+    assert await service.sync_work_item("payments", 42) is None
+    client.work_item_comments.assert_not_awaited()
+
+
 async def test_work_item_delete_retires_project_facts_and_removes_checkpoint() -> None:
     checkpoints = AsyncMock()
     service = ReconciliationService(
@@ -59,6 +89,7 @@ async def test_reconciliation_retires_work_items_missing_from_azure_devops() -> 
     client = AsyncMock()
     client.list_work_item_ids.return_value = [42]
     client.get_work_item.return_value = work_item_payload()
+    client.work_item_comments.return_value = []
     checkpoints = AsyncMock()
     checkpoints.list_for_repository.return_value = {"42": "7", "43": "9"}
     checkpoints.get.return_value = "7"

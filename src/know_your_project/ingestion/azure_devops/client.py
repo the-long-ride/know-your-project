@@ -6,6 +6,7 @@ import httpx
 from know_your_project.ingestion.models import ChangedFile, GitFile, GitRef
 
 _DIFF_PAGE_SIZE = 1000
+_COMMENT_PAGE_SIZE = 200
 
 class AzureDevOpsClient:
     def __init__(self, *, base_url: str, project: str, token: str) -> None:
@@ -150,6 +151,30 @@ class AzureDevOpsClient:
         return await self._get_json(
             f"wit/workitems/{work_item_id}", {"$expand": "relations"}
         )
+
+    async def work_item_comments(self, work_item_id: int) -> list[str]:
+        """Comment HTML of a work item, oldest first, deleted comments excluded."""
+        comments: list[str] = []
+        token: str | None = None
+        while True:
+            params = {
+                # The comments endpoint only exists as a preview API; 7.1 has
+                # no stable version of it.
+                "api-version": "7.1-preview.4",
+                "order": "asc",
+                "$top": str(_COMMENT_PAGE_SIZE),
+            }
+            if token is not None:
+                params["continuationToken"] = token
+            body = await self._get_json(f"wit/workItems/{work_item_id}/comments", params)
+            comments.extend(
+                str(item["text"])
+                for item in body.get("comments", [])
+                if not item.get("isDeleted", False)
+            )
+            token = body.get("continuationToken")
+            if not token:
+                return comments
 
     async def list_work_item_ids(self, work_item_types: tuple[str, ...]) -> list[int]:
         if not work_item_types:

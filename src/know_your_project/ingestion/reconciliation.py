@@ -198,7 +198,10 @@ class ReconciliationService:
         known = await self._checkpoints.get(project, _WORK_ITEM_REPOSITORY, key)
         if known == revision:
             return None
-        artifact = work_item_artifact(ProjectId(project), payload)
+        # Fetched only after the revision check: unchanged work items must not
+        # cost an extra request on every reconciliation pass.
+        comments = await self._client.work_item_comments(work_item_id)
+        artifact = work_item_artifact(ProjectId(project), payload, comments=comments)
         await self._pipeline.persist_project_artifact(ProjectId(project), artifact)
         await self._checkpoints.set(project, _WORK_ITEM_REPOSITORY, key, revision)
         return artifact
