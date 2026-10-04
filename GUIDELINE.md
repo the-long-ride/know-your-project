@@ -165,15 +165,17 @@ These are already the defaults, so no settings need changing. `gpt-oss:20b` and 
 
 ### Optional: documents, spreadsheets and images
 
-Git sync can also read Excel (`.xlsx`), PDF and image (`.png`, `.jpg`) files, but only when you turn it on. Skip this unless you need it.
+Git sync can also read Excel (`.xlsx`), PDF and image (`.png`, `.jpg`, `.jpeg`) files, but only when you turn it on. Skip this unless you need it.
 
-1. Install the extra libraries: `uv sync --extra documents`. For Docker, build with `docker build --build-arg KYP_EXTRAS=documents .`; Docling pulls torch, so the image grows by several GB. Docling is what OCRs scanned PDFs; without it, only PDFs with a text layer yield text.
-2. Pull a vision model for images: `ollama pull qwen2.5vl:7b`, or the smaller `ollama pull granite3.2-vision:2b` (then set `local_vision_model` to match).
+1. Install the extra libraries: `uv sync --extra documents`. For Docker, build with `docker build --build-arg KYP_EXTRAS=documents .`; Docling pulls torch, so the image grows by several GB. `pypdf` (text-layer PDFs) and Docling (OCR of scanned PDFs) are both installed only by this extra. Without it, `.pdf` and `.xlsx` files are skipped and a `document_converter_unavailable` audit event is logged; without Docling, only PDFs with a text layer yield text.
+2. Pull a vision model for images: `ollama pull qwen2.5vl:7b`, or the smaller `ollama pull granite3.2-vision:2b` (then set `local_vision_model` to match). Image conversion cannot be turned off separately: once `document_conversion_enabled` is on, the vision model must be available, otherwise the sync stops at the first image until it is.
 3. Set `document_conversion_enabled` to `true`.
 
-Limits, all adjustable in the Documents group: spreadsheets are cut at 500 rows per sheet (`spreadsheet_max_rows_per_sheet`), PDFs at their first 200 pages, and files over 20 MiB (`document_max_bytes`) are not downloaded.
+Limits: two are settings in the Documents group, the spreadsheet row limit (`spreadsheet_max_rows_per_sheet`, 500 rows per sheet) and the download size limit (`document_max_bytes`, 20 MiB; larger files are not downloaded). The others are fixed in code: PDFs are cut at their first 200 pages, spreadsheets scan at most 10,000 rows and 100 columns per sheet, and at most 20 convertible attachments and embedded images are converted per work item (embedded images first; the rest are skipped and logged).
 
-Agree the redaction rules with the AI team before enabling this on real data: spreadsheets and screenshots often contain personal or commercial information.
+Agree the redaction rules with the AI team before enabling this on real data: spreadsheets and screenshots often contain personal or commercial information. Redaction currently masks e-mail addresses, `+`-prefixed phone numbers, Norwegian and Swedish national ID numbers, and @mentions; plain-formatted local phone numbers and personal names in free text are not masked.
+
+Applying this to existing data: content that is already synced and unchanged is not reprocessed. Work items keep their previous text until their revision changes, enabling document conversion later does not collect binary files that have not changed, and changing `local_vision_model` or `spreadsheet_max_rows_per_sheet` does not re-convert files that were already converted. To apply new rendering or conversion settings to everything, run `kyp reset` (see "Resetting local state for a clean re-sync"): it deletes the sync state and the graph (use `--no-graph` to keep the graph), keeps your settings, and the next `kyp sync` re-reads everything.
 
 ## 5. Run the test suite
 
