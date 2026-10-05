@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import httpx
 import pytest
@@ -13,7 +13,11 @@ from know_your_project.ingestion.azure_devops.client import (
     DocumentTooLargeError,
     ForeignAttachmentError,
 )
-from know_your_project.ingestion.reconciliation import ReconciliationService
+from know_your_project.ingestion.reconciliation import (
+    _MAX_ATTEMPTS,
+    ReconciliationService,
+    TransientAttachmentError,
+)
 from know_your_project.ingestion.webhooks import (
     AzureDevOpsWebhookHandler,
     parse_work_item_event,
@@ -201,6 +205,8 @@ def _attachment_service(
     checkpoints.get_converted_attachment.side_effect = lambda project, attachment_id: (
         (cached or {}).get(attachment_id)
     )
+    # A first failed attempt, which is below the limit where a retry is given up.
+    checkpoints.set_failed.return_value = 1
     pipeline = AsyncMock()
     service = ReconciliationService(
         client=client,
@@ -265,15 +271,25 @@ async def test_attachment_shared_by_description_and_relation_is_converted_once()
     assert checkpoints.set_converted_attachment.await_count == 1
 
 
+def _status_error(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("GET", f"{_ATTACHMENTS}/{_FILE1}")
+    return httpx.HTTPStatusError(
+        "failed", request=request, response=httpx.Response(status, request=request)
+    )
+
+
 @pytest.mark.parametrize(
-    "error",
+    ("error", "status"),
     [
-        DocumentTooLargeError("too big"),
-        DocumentConversionError("corrupt"),
-        httpx.ConnectError("down"),
+        (DocumentTooLargeError("too big"), None),
+        (DocumentConversionError("corrupt"), None),
+        (_status_error(404), 404),
+        (_status_error(403), 403),
     ],
 )
-async def test_failed_attachment_does_not_fail_work_item(error: Exception, audit_events: list) -> None:
+async def test_failed_attachment_does_not_fail_work_item(
+    error: Exception, status: int | None, audit_events: list
+) -> None:
     service, client, checkpoints, pipeline = _attachment_service(_attachment_payload())
     client.attachment_bytes.side_effect = [b"bytes", error]
 
@@ -288,8 +304,69 @@ async def test_failed_attachment_does_not_fail_work_item(error: Exception, audit
     assert [c.args[1] for c in checkpoints.set_converted_attachment.await_args_list] == [_IMG1]
     assert (
         "attachment_conversion_failed",
-        {"attachment_id": _FILE1, "error_type": type(error).__name__},
+        {"attachment_id": _FILE1, "error_type": type(error).__name__, "status": status},
     ) in audit_events
+    # Nothing here can improve by waiting, so no retry is queued.
+    assert call("payments", "__work_items__", "attachments", f"42:{_FILE1}", True) not in (
+        checkpoints.set_failed.await_args_list
+    )
+
+
+@pytest.mark.parametrize(
+    "error", [httpx.ConnectError("down"), httpx.ReadTimeout("slow"), _status_error(502)]
+)
+async def test_transient_attachment_failure_leaves_the_work_item_unsynced(
+    error: Exception,
+) -> None:
+    service, client, checkpoints, pipeline = _attachment_service(_attachment_payload())
+    client.attachment_bytes.side_effect = [b"bytes", error]
+
+    with pytest.raises(TransientAttachmentError):
+        await service.sync_work_item("payments", 42)
+
+    # Not persisted and not checkpointed: the next pass fetches it again.
+    pipeline.persist_project_artifact.assert_not_awaited()
+    checkpoints.set.assert_not_awaited()
+    checkpoints.set_failed.assert_awaited_with(
+        "payments", "__work_items__", "attachments", f"42:{_FILE1}", True
+    )
+
+
+async def test_attachment_that_keeps_failing_transiently_is_given_up_on() -> None:
+    service, client, checkpoints, _ = _attachment_service(_attachment_payload())
+    client.attachment_bytes.side_effect = [b"bytes", httpx.ConnectError("down")]
+    checkpoints.set_failed.return_value = _MAX_ATTEMPTS
+
+    artifact = await service.sync_work_item("payments", 42)
+
+    assert artifact is not None
+    assert "### budget.xlsx\n(attachment could not be converted)" in artifact.content
+    checkpoints.set.assert_awaited_once()
+
+
+async def test_successful_conversion_clears_the_failure_record() -> None:
+    service, _, checkpoints, _ = _attachment_service(_attachment_payload())
+
+    await service.sync_work_item("payments", 42)
+
+    checkpoints.set_failed.assert_any_await(
+        "payments", "__work_items__", "attachments", f"42:{_FILE1}", False
+    )
+
+
+async def test_reconciliation_moves_on_from_a_deferred_work_item() -> None:
+    first = _attachment_payload()
+    second = {**work_item_payload(), "id": 43}
+    service, client, checkpoints, pipeline = _attachment_service(first)
+    client.list_work_item_ids.return_value = [42, 43]
+    client.get_work_item.side_effect = [first, second]
+    client.attachment_bytes.side_effect = httpx.ConnectError("down")
+    checkpoints.list_for_repository.return_value = {}
+
+    await service.reconcile_work_items("payments", ("Product Backlog Item",))
+
+    persisted = [c.args[1] for c in pipeline.persist_project_artifact.await_args_list]
+    assert [str(a.artifact_id) for a in persisted] == ["work-item:43"]
 
 
 async def test_conversion_failure_is_not_cached() -> None:

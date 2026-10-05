@@ -1,13 +1,12 @@
 import base64
 from typing import Any, cast
-from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 from know_your_project.ingestion.azure_devops.attachment_ids import (
-    attachment_guid,
+    AttachmentUrl,
+    parse_attachment_url,
     path_segments,
-    raw_path,
 )
 from know_your_project.ingestion.models import ChangedFile, GitFile, GitRef
 
@@ -175,14 +174,15 @@ class AzureDevOpsClient:
         from the client's own root. Otherwise a path such as `attachments/../../x`
         would reach any other endpoint the PAT can read.
         """
-        guid = self._attachment_guid(url)
+        attachment = self._own_attachment(url)
         params = {"api-version": "7.1"}
-        file_name = parse_qs(urlsplit(url).query).get("fileName", [""])[0]
-        if file_name:
-            params = {"fileName": file_name, **params}
-        return await self._download(f"{self._root}/wit/attachments/{guid}", params, label=guid)
+        if attachment.file_name:
+            params = {"fileName": attachment.file_name, **params}
+        return await self._download(
+            f"{self._root}/wit/attachments/{attachment.guid}", params, label=attachment.guid
+        )
 
-    def _attachment_guid(self, url: str) -> str:
+    def _own_attachment(self, url: str) -> AttachmentUrl:
         # Parsed with httpx, the parser requests are made with: a second parser
         # (urllib) can read the same string as a different host, e.g. around
         # backslashes, and that disagreement is the classic way past a host check.
@@ -205,15 +205,14 @@ class AzureDevOpsClient:
             )
         # The path is judged as written: httpx has already resolved any ".." in
         # `parsed`, so the raw string is the only place a traversal is visible.
-        guid = attachment_guid(url)
-        segments = path_segments(raw_path(url) or "")
-        if guid is None or segments is None:
+        attachment = parse_attachment_url(url)
+        if attachment is None:
             raise ForeignAttachmentError("attachment URL does not name a work-item attachment")
         # Another organisation on the same host (dev.azure.com/otherorg/...).
         prefix = self._org_path
-        if [s.casefold() for s in segments[: len(prefix)]] != prefix:
+        if [s.casefold() for s in attachment.segments[: len(prefix)]] != prefix:
             raise ForeignAttachmentError("attachment is not in the configured organisation")
-        return guid
+        return attachment
 
     async def _download(
         self, url: str | httpx.URL, params: dict[str, str] | None, *, label: str

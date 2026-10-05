@@ -1,3 +1,6 @@
+import sys
+from types import ModuleType, SimpleNamespace
+
 import pytest
 
 from know_your_project.extraction.converters import DocumentConversionError, pdf
@@ -80,23 +83,63 @@ async def test_pages_beyond_cap_are_noted(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 async def test_docling_path_is_used_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(pdf, "_docling_markdown", lambda data, name: "# From Docling")
+    monkeypatch.setattr(PdfConverter, "_docling_markdown", lambda self, data, name: "# Docling")
 
     text = await PdfConverter(use_docling=True).convert(_minimal_pdf("ignored"), "a.pdf")
 
-    assert text == "# From Docling"
+    assert text == "# Docling"
 
 
 async def test_docling_failure_is_mapped_to_conversion_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail(data: bytes, name: str) -> str:
+    def fail(self: PdfConverter, data: bytes, name: str) -> str:
         raise RuntimeError("model crashed")
 
-    monkeypatch.setattr(pdf, "_docling_markdown", fail)
+    monkeypatch.setattr(PdfConverter, "_docling_markdown", fail)
 
     with pytest.raises(DocumentConversionError):
         await PdfConverter(use_docling=True).convert(_minimal_pdf("x"), "a.pdf")
+
+
+async def test_docling_models_are_loaded_once_for_many_pdfs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built: list[object] = []
+
+    class FakeDocument:
+        def export_to_markdown(self) -> str:
+            return "# Docling"
+
+    class FakeDoclingConverter:
+        def __init__(self) -> None:
+            built.append(self)
+
+        def convert(self, stream: object) -> SimpleNamespace:
+            return SimpleNamespace(document=FakeDocument())
+
+    base_models = ModuleType("docling.datamodel.base_models")
+    base_models.DocumentStream = lambda name, stream: object()  # type: ignore[attr-defined]
+    document_converter = ModuleType("docling.document_converter")
+    document_converter.DocumentConverter = FakeDoclingConverter  # type: ignore[attr-defined]
+    datamodel = ModuleType("docling.datamodel")
+    datamodel.base_models = base_models  # type: ignore[attr-defined]
+    package = ModuleType("docling")
+    package.datamodel = datamodel  # type: ignore[attr-defined]
+    package.document_converter = document_converter  # type: ignore[attr-defined]
+    for module_name, module in {
+        "docling": package,
+        "docling.datamodel": datamodel,
+        "docling.datamodel.base_models": base_models,
+        "docling.document_converter": document_converter,
+    }.items():
+        monkeypatch.setitem(sys.modules, module_name, module)
+
+    converter = PdfConverter(use_docling=True)
+    for _ in range(3):
+        assert await converter.convert(b"%PDF", "a.pdf") == "# Docling"
+
+    assert len(built) == 1
 
 
 def test_docling_available_reports_a_bool() -> None:

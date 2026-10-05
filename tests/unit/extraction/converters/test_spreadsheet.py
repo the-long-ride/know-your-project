@@ -50,7 +50,9 @@ async def test_rows_beyond_cap_are_noted() -> None:
     assert "(3 more rows not shown)" in text
 
 
-async def test_empty_and_formula_cells_render_blank() -> None:
+async def test_uncalculated_formula_shows_the_formula_and_empty_cells_stay_blank() -> None:
+    # A workbook written by a library has no cached results, so without the formula
+    # such a cell would read as blank.
     workbook = Workbook()
     sheet = workbook.active
     assert sheet is not None
@@ -60,8 +62,33 @@ async def test_empty_and_formula_cells_render_blank() -> None:
     text = await SpreadsheetConverter(max_rows_per_sheet=10).convert(_xlsx(workbook), "b.xlsx")
 
     assert "None" not in text
-    assert "=A1" not in text
-    assert "| 1 |  |  |" in text
+    assert "| 1 |  | =A1*2 |" in text
+
+
+async def test_hidden_sheets_are_left_out() -> None:
+    workbook = Workbook()
+    shown = workbook.active
+    assert shown is not None
+    shown.title = "Public"
+    shown.append(["Topic"])
+    secret = workbook.create_sheet("Lookup")
+    secret.append(["Internal"])
+    secret.sheet_state = "hidden"
+
+    text = await SpreadsheetConverter(max_rows_per_sheet=10).convert(_xlsx(workbook), "b.xlsx")
+
+    assert "## Public" in text
+    assert "Lookup" not in text
+    assert "Internal" not in text
+
+
+async def test_workbook_that_unpacks_too_large_is_rejected() -> None:
+    workbook = Workbook()
+    workbook.active.append(["x"])  # type: ignore[union-attr]
+    converter = SpreadsheetConverter(max_rows_per_sheet=10, max_unpacked_bytes=10)
+
+    with pytest.raises(DocumentConversionError, match="too large"):
+        await converter.convert(_xlsx(workbook), "b.xlsx")
 
 
 async def test_empty_sheet_is_noted() -> None:

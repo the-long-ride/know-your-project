@@ -3,6 +3,7 @@ from collections.abc import Sequence
 from typing import Protocol
 
 from know_your_project.extraction.converters.redaction import redact
+from know_your_project.extraction.converters.suffixes import PDF_SUFFIXES, SPREADSHEET_SUFFIXES
 from know_your_project.infrastructure.logging import audit
 
 
@@ -23,10 +24,10 @@ class DocumentConverters:
 
     def __init__(self, converters: Sequence[DocumentConverter]) -> None:
         self._converters = tuple(converters)
-
-    @property
-    def suffixes(self) -> tuple[str, ...]:
-        return tuple(suffix for converter in self._converters for suffix in converter.suffixes)
+        # Read once per file by the collectors, so built here rather than on each access.
+        self.suffixes = tuple(
+            suffix for converter in self._converters for suffix in converter.suffixes
+        )
 
     def supports(self, name: str) -> bool:
         return self._find(name) is not None
@@ -52,12 +53,6 @@ class DocumentConverters:
         return None
 
 
-# Repeated from the converter classes, which cannot be imported to read them when
-# their library is missing.
-_SPREADSHEET_SUFFIXES = (".xlsx",)
-_PDF_SUFFIXES = (".pdf",)
-
-
 def _installed(*modules: str) -> bool:
     return any(importlib.util.find_spec(module) is not None for module in modules)
 
@@ -69,12 +64,14 @@ def default_converters(
     vision_model: str,
     timeout_seconds: float,
     max_rows_per_sheet: int,
+    convert_images: bool = True,
 ) -> DocumentConverters:
     """Every converter whose library is installed.
 
     The libraries live in the optional `documents` extra, so a converter whose
     library (openpyxl, pypdf) is missing is skipped and reported, and its files stay
-    ignored as before, rather than failing startup.
+    ignored as before, rather than failing startup. Images need no library, only a
+    vision model, so `convert_images` is what switches them off.
     """
     # Each converter module is imported inside its own branch: spreadsheet and pdf
     # import their library at module level, so importing them without the extra
@@ -86,7 +83,7 @@ def default_converters(
 
         converters.append(SpreadsheetConverter(max_rows_per_sheet=max_rows_per_sheet))
     else:
-        _audit_unavailable(_SPREADSHEET_SUFFIXES)
+        _audit_unavailable(SPREADSHEET_SUFFIXES)
     # pypdf is the baseline backend and is imported unconditionally by the PDF
     # converter; Docling is an optional upgrade on top (OCR for scanned PDFs).
     if _installed("pypdf"):
@@ -94,17 +91,18 @@ def default_converters(
 
         converters.append(PdfConverter(use_docling=docling_available()))
     else:
-        _audit_unavailable(_PDF_SUFFIXES)
-    from know_your_project.extraction.converters.image import ImageConverter
+        _audit_unavailable(PDF_SUFFIXES)
+    if convert_images:
+        from know_your_project.extraction.converters.image import ImageConverter
 
-    converters.append(
-        ImageConverter(
-            base_url=base_url,
-            api_key=api_key,
-            model=vision_model,
-            timeout_seconds=timeout_seconds,
+        converters.append(
+            ImageConverter(
+                base_url=base_url,
+                api_key=api_key,
+                model=vision_model,
+                timeout_seconds=timeout_seconds,
+            )
         )
-    )
     return DocumentConverters(converters)
 
 

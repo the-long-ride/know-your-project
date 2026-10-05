@@ -106,6 +106,7 @@ The key never leaves your machine and is not a real trust anchor, so never point
 - `local_llm_timeout_seconds`: `300`, per extraction request. Raise it if files fail with `ReadTimeout`.
 - `local_vision_model`: `qwen2.5vl:7b`. Only used when `document_conversion_enabled` is on.
 - `document_conversion_enabled`: `false`. Turns on Excel, PDF and image conversion (see "Optional: documents, spreadsheets and images").
+- `document_convert_images`: `true`. Set it to `false` to skip image files and keep Excel and PDF conversion.
 - `document_max_bytes`: `20971520` (20 MiB). Larger files are not downloaded.
 - `spreadsheet_max_rows_per_sheet`: `500`.
 - `azdo_repositories`: empty, which disables Git sync. Set it to comma-separated repo IDs or names to enable it.
@@ -168,7 +169,7 @@ These are already the defaults, so no settings need changing. `gpt-oss:20b` and 
 Git sync can also read Excel (`.xlsx`), PDF and image (`.png`, `.jpg`, `.jpeg`) files, but only when you turn it on. Skip this unless you need it.
 
 1. Install the extra libraries: `uv sync --extra documents`. For Docker, build with `docker build --build-arg KYP_EXTRAS=documents .`; Docling pulls torch, so the image grows by several GB. `pypdf` (text-layer PDFs) and Docling (OCR of scanned PDFs) are both installed only by this extra. Without it, `.pdf` and `.xlsx` files are skipped and a `document_converter_unavailable` audit event is logged; without Docling, only PDFs with a text layer yield text.
-2. Pull a vision model for images: `ollama pull qwen2.5vl:7b`, or the smaller `ollama pull granite3.2-vision:2b` (then set `local_vision_model` to match). Image conversion cannot be turned off separately: once `document_conversion_enabled` is on, the vision model must be available, otherwise the sync stops at the first image until it is.
+2. Pull a vision model for images: `ollama pull qwen2.5vl:7b`, or the smaller `ollama pull granite3.2-vision:2b` (then set `local_vision_model` to match). Every image goes to the vision model, so a repository with many icons or screenshots can stall the first sync: list those paths in `index_exclude_patterns`, or set `document_convert_images` to `false`. While images are on, the vision model must be available (the connection check reports it), otherwise the sync stops at the first image until it is. Docling downloads its model weights on first use; for an offline deployment run `docling-tools models download` once and mount the result.
 3. Set `document_conversion_enabled` to `true`.
 
 Limits: two are settings in the Documents group, the spreadsheet row limit (`spreadsheet_max_rows_per_sheet`, 500 rows per sheet) and the download size limit (`document_max_bytes`, 20 MiB; larger files are not downloaded). The others are fixed in code: PDFs are cut at their first 200 pages, spreadsheets scan at most 10,000 rows and 100 columns per sheet, and at most 20 convertible attachments and embedded images are converted per work item (embedded images first; the rest are skipped and logged).

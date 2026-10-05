@@ -168,6 +168,7 @@ def test_invalid_release_pattern_is_rejected() -> None:
 def test_document_settings_defaults() -> None:
     settings = Settings(**_VALID_KWARGS)  # type: ignore[arg-type]
     assert settings.document_conversion_enabled is False
+    assert settings.document_convert_images is True
     assert settings.local_vision_model == "qwen2.5vl:7b"
     assert settings.document_max_bytes == 20 * 1024 * 1024
     assert settings.spreadsheet_max_rows_per_sheet == 500
@@ -176,6 +177,7 @@ def test_document_settings_defaults() -> None:
 def test_document_settings_are_grouped_for_the_settings_ui() -> None:
     groups = {field.name: field.group for field in setting_fields()}
     assert groups["document_conversion_enabled"] == "Documents"
+    assert groups["document_convert_images"] == "Documents"
     assert groups["document_max_bytes"] == "Documents"
     assert groups["spreadsheet_max_rows_per_sheet"] == "Documents"
     assert groups["local_vision_model"] == "Local models"

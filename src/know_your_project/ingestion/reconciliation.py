@@ -51,6 +51,21 @@ _MAX_ATTEMPTS = 3
 # reported) rather than stalling the sync on one item.
 _MAX_ATTACHMENTS_PER_WORK_ITEM = 20
 ArtifactKind = Literal["source", "document", "html"]
+# Where failed attachment downloads are counted, in the same table as failed files.
+_ATTACHMENT_FAILURES = "attachments"
+
+
+class TransientAttachmentError(Exception):
+    """An attachment could not be fetched or converted this time, but may next time."""
+
+
+def _is_transient(error: Exception) -> bool:
+    """Whether trying the same attachment again could succeed."""
+    if isinstance(error, httpx.HTTPStatusError):
+        status = error.response.status_code
+        return status in (408, 429) or status >= 500
+    return isinstance(error, httpx.TransportError)
+
 
 
 # Structured files with a deterministic (no-LLM) parser, recognised by the
@@ -293,19 +308,20 @@ class ReconciliationService:
         images: list[ConvertedAttachment] = []
         attachments: list[ConvertedAttachment] = []
         for ref, is_image in selected:
-            converted = await self._convert_attachment(project, ref)
+            converted = await self._convert_attachment(project, work_item_id, ref)
             if converted is not None:
                 (images if is_image else attachments).append(converted)
         return images, attachments
 
     async def _convert_attachment(
-        self, project: str, ref: AttachmentRef
+        self, project: str, work_item_id: int, ref: AttachmentRef
     ) -> ConvertedAttachment | None:
         converters = self._converters
         assert converters is not None  # only reached with conversion enabled
         cached = await self._checkpoints.get_converted_attachment(project, ref.attachment_id)
         if cached is not None:
             return ConvertedAttachment(ref.name, cached)
+        failure_key = f"{work_item_id}:{ref.attachment_id}"
         try:
             data = await self._client.attachment_bytes(ref.url)
             text = await converters.convert(data, ref.name)
@@ -317,11 +333,23 @@ class ReconciliationService:
                 "attachment_conversion_failed",
                 attachment_id=ref.attachment_id,
                 error_type=type(exc).__name__,
+                status=exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None,
             )
+            if _is_transient(exc):
+                attempts = await self._checkpoints.set_failed(
+                    project, _WORK_ITEM_REPOSITORY, _ATTACHMENT_FAILURES, failure_key, True
+                )
+                # The work item is left unsynced so a later pass tries again, but not
+                # forever: a file that keeps failing is listed with a placeholder.
+                if attempts < _MAX_ATTEMPTS:
+                    raise TransientAttachmentError(work_item_id) from exc
             return ConvertedAttachment(ref.name, None)
         # The text is already redacted by the converters, and only successes are
         # cached, so a failed attachment is tried again.
         await self._checkpoints.set_converted_attachment(project, ref.attachment_id, text)
+        await self._checkpoints.set_failed(
+            project, _WORK_ITEM_REPOSITORY, _ATTACHMENT_FAILURES, failure_key, False
+        )
         return ConvertedAttachment(ref.name, text)
 
     async def delete_work_item(
@@ -347,7 +375,12 @@ class ReconciliationService:
         current_ids = set(await self._client.list_work_item_ids(work_item_types))
         known = await self._checkpoints.list_for_repository(project, _WORK_ITEM_REPOSITORY)
         for work_item_id in sorted(current_ids):
-            await self.sync_work_item(project, work_item_id)
+            try:
+                await self.sync_work_item(project, work_item_id)
+            except TransientAttachmentError:
+                # Its checkpoint did not advance, so the next pass retries it; the
+                # other work items must not wait for that.
+                audit("work_item_sync_deferred", work_item_id=work_item_id)
         for key, revision in known.items():
             if key.isdigit() and int(key) not in current_ids:
                 await self.delete_work_item(

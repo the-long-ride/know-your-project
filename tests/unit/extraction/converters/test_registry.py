@@ -100,6 +100,35 @@ async def test_default_converters_include_every_format_when_libraries_are_instal
         await converters.aclose()
 
 
+async def test_images_can_be_switched_off() -> None:
+    converters = default_converters(
+        base_url="http://llm/v1",
+        api_key="local",
+        vision_model="vision",
+        timeout_seconds=30,
+        max_rows_per_sheet=500,
+        convert_images=False,
+    )
+    try:
+        assert not converters.supports("shot.png")
+        assert converters.supports("sheet.xlsx")
+    finally:
+        await converters.aclose()
+
+
+async def test_suffix_constants_match_the_converter_classes() -> None:
+    # The registry reads the constants because a converter's module cannot be imported
+    # when its library is missing; the classes must not drift from them.
+    from know_your_project.extraction.converters import suffixes
+    from know_your_project.extraction.converters.image import ImageConverter
+    from know_your_project.extraction.converters.pdf import PdfConverter
+    from know_your_project.extraction.converters.spreadsheet import SpreadsheetConverter
+
+    assert SpreadsheetConverter.suffixes == suffixes.SPREADSHEET_SUFFIXES
+    assert PdfConverter.suffixes == suffixes.PDF_SUFFIXES
+    assert ImageConverter.suffixes == suffixes.IMAGE_SUFFIXES
+
+
 async def test_default_converters_skips_spreadsheet_without_openpyxl(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

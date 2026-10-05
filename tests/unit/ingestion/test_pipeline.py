@@ -334,6 +334,7 @@ async def test_load_failure_is_isolated_and_recorded(monkeypatch) -> None:
     checkpoints.set_failed.assert_awaited_once_with("p", "r", "refs/tags/v1", "broken", True)
     assert ("artifact_load_failed", {
         "project_id": "p", "artifact_id": "broken", "error_type": "RuntimeError",
+        "status": None,
     }) in events
     finished = next(f for e, f in events if e == "sync_finished")
     assert finished["failed"] == 1

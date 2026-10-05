@@ -131,11 +131,14 @@ class Settings(BaseModel):
         description="Embedding model.",
         json_schema_extra=_meta(MODELS),
     )
-    # Read pictures in Git (screenshots, diagrams) as text, so a vision-capable
+    # Read pictures (screenshots, diagrams) as text, so a vision-capable
     # model is needed; it only loads when document conversion is enabled.
     local_vision_model: str = Field(
         default="qwen2.5vl:7b",
-        description="Vision model that describes image files when document conversion is on.",
+        description=(
+            "Vision model that describes images, in Git and in work items, "
+            "when document conversion is on."
+        ),
         json_schema_extra=_meta(MODELS),
     )
     # A local model on CPU can take minutes on a large file; too low a value
@@ -150,13 +153,27 @@ class Settings(BaseModel):
     # redaction rules must be agreed before real data goes through it.
     document_conversion_enabled: bool = Field(
         default=False,
-        description="Convert Excel, PDF and image files in Git to text for indexing.",
+        description=(
+            "Convert Excel, PDF and image files, in Git and attached to work items, "
+            "to text for indexing."
+        ),
+        json_schema_extra=_meta(DOCUMENTS),
+    )
+    document_convert_images: bool = Field(
+        default=True,
+        description=(
+            "Describe image files with the vision model when document conversion is on. "
+            "Turn off to skip images; repositories with many icons or screenshots are slow."
+        ),
         json_schema_extra=_meta(DOCUMENTS),
     )
     document_max_bytes: int = Field(
         default=20 * 1024 * 1024,
         gt=0,
-        description="Largest document or image, in bytes, that is downloaded for conversion.",
+        description=(
+            "Largest document or image, in bytes, that is downloaded for conversion "
+            "(Git files and work item attachments)."
+        ),
         json_schema_extra=_meta(DOCUMENTS),
     )
     spreadsheet_max_rows_per_sheet: int = Field(

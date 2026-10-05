@@ -13,7 +13,12 @@ _URL = "http://ollama/v1/chat/completions"
 
 def _converter() -> ImageConverter:
     return ImageConverter(
-        base_url="http://ollama/v1", api_key="key", model="vision-model", timeout_seconds=5
+        base_url="http://ollama/v1",
+        api_key="key",
+        model="vision-model",
+        timeout_seconds=5,
+        max_retries=2,
+        retry_delay_seconds=0,
     )
 
 
@@ -72,6 +77,19 @@ async def test_unreachable_server_raises_model_server_unavailable() -> None:
     with pytest.raises(ModelServerUnavailableError):
         await converter.convert(b"x", "a.png")
     await converter.aclose()
+
+
+@respx.mock
+async def test_a_brief_outage_is_ridden_out_like_extraction_does() -> None:
+    route = respx.post(_URL).mock(
+        side_effect=[httpx.ConnectError("restarting"), httpx.ConnectError("restarting"), _answer("ok")]
+    )
+    converter = _converter()
+
+    assert await converter.convert(b"x", "a.png") == "ok"
+    await converter.aclose()
+
+    assert route.call_count == 3
 
 
 @respx.mock

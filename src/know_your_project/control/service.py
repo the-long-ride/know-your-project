@@ -213,7 +213,11 @@ class ControlService:
                 available = {str(item.get("id")) for item in response.json().get("data", [])}
         except Exception as exc:  # noqa: BLE001 - reported, not raised
             return Check("model server", False, f"{type(exc).__name__}: {exc}")
-        wanted = (settings.local_llm_model, settings.local_embedding_model)
+        wanted = [settings.local_llm_model, settings.local_embedding_model]
+        # Only needed (and so only checked) when images are converted: without it the
+        # first image in any repository would stop the sync.
+        if settings.document_conversion_enabled and settings.document_convert_images:
+            wanted.append(settings.local_vision_model)
         # Ollama lists "name:latest" for a model pulled without a tag.
         missing = [
             model for model in wanted

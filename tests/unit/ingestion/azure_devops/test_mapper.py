@@ -123,7 +123,8 @@ def test_embedded_attachments_reads_org_image_urls() -> None:
 
 def test_embedded_attachments_defaults_the_name_and_unescapes_the_url() -> None:
     plain = embedded_attachments(f'<img src="{_ORG_ATTACHMENT}">')
-    assert plain == [AttachmentRef(_GUID, _ORG_ATTACHMENT, "image.png")]
+    # The id is in the name so two pasted screenshots do not share one heading.
+    assert plain == [AttachmentRef(_GUID, _ORG_ATTACHMENT, f"image-{_GUID[:8]}.png")]
     escaped = embedded_attachments(
         f'<img src="{_ORG_ATTACHMENT}?fileName=a.png&amp;download=true">'
     )

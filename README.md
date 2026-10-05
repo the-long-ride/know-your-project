@@ -182,17 +182,19 @@ Source is deterministically parsed before the local LLM receives bounded interna
 
 Off by default. Turn on `document_conversion_enabled` (group Documents in the settings UI or `kyp settings set document_conversion_enabled true`) and Git sync also reads these binary files, converts each to text, and sends the text through the same extraction pipeline as Markdown:
 
-- **Excel** (`.xlsx`): every worksheet as a Markdown table. Large sheets are cut at 500 rows each by default (`spreadsheet_max_rows_per_sheet`).
+- **Excel** (`.xlsx`): every visible worksheet as a Markdown table; hidden sheets are left out. Large sheets are cut at 500 rows each by default (`spreadsheet_max_rows_per_sheet`). A formula that was never calculated (a workbook written by a library, not saved by Excel) shows the formula text instead of a blank cell.
 - **PDF** (`.pdf`): the text layer, page by page. Only the first 200 pages are read. Text-layer PDFs are read with `pypdf` and scanned PDFs are OCRed with Docling, both installed only by the `documents` extra. Without Docling a scanned PDF yields a note that it has no extractable text.
 - **Images** (`.png`, `.jpg`, `.jpeg`): described by a local vision model (`local_vision_model`, default `qwen2.5vl:7b`).
 
 Files larger than `document_max_bytes` (20 MiB by default) are not downloaded in full and fail with a clear error instead. Suffixes match case-insensitively, so `Diagram.PNG` counts. Work items are converted too: at most 20 convertible attachments and embedded images per work item (embedded images first), the rest are skipped and logged.
 
-Image conversion cannot be turned off separately. Once `document_conversion_enabled` is on, a vision model must be available; if it has not been pulled, the sync stops at the first image until it is.
+Every image goes to the vision model, which is slow on a CPU. A repository with many icons or screenshots can stall the first sync, so either list those paths in `index_exclude_patterns` or switch images off with `document_convert_images` (Excel and PDF keep working). While images are on, `kyp settings test` reports a vision model that has not been pulled, and the sync stops at the first image until it is. A brief model server outage is retried, as it is for extraction.
+
+A work item attachment that cannot be fetched because of a network error, a timeout or a 5xx answer leaves its work item unsynced, and the next reconciliation pass tries again; after 3 failed attempts in total it is listed with a placeholder instead (`kyp failures --retry` makes it eligible again). A missing, forbidden, oversized or unreadable file gets the placeholder at once.
 
 Setup:
 
-1. Install the libraries: `uv sync --extra documents` locally, or build the image with `docker build --build-arg KYP_EXTRAS=documents .`. The extra includes Docling, which brings torch and makes the image several GB. Without the extra, `.pdf` and `.xlsx` files are skipped with a `document_converter_unavailable` audit event, and stay ignored.
+1. Install the libraries: `uv sync --extra documents` locally, or build the image with `docker build --build-arg KYP_EXTRAS=documents .`. The extra includes Docling, which brings torch and makes the image several GB, and which downloads its layout and OCR model weights from the internet on first use. For an offline deployment, fetch them once with `docling-tools models download` and mount the result. Without the extra, `.pdf` and `.xlsx` files are skipped with a `document_converter_unavailable` audit event, and stay ignored.
 2. Pull a vision model: `ollama pull qwen2.5vl:7b` (or the smaller `granite3.2-vision:2b`, then set `local_vision_model`).
 3. Set `document_conversion_enabled` to `true`.
 

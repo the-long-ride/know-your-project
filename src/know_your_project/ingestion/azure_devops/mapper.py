@@ -2,21 +2,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
-from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup
 
 from know_your_project.domain.artifacts import SourceArtifact
 from know_your_project.domain.ids import ArtifactId, ProjectId
 from know_your_project.extraction.converters import redact
-from know_your_project.ingestion.azure_devops.attachment_ids import attachment_guid
+from know_your_project.ingestion.azure_devops.attachment_ids import parse_attachment_url
 
 _BLOCK_TAGS = (
     "p", "div", "li", "ul", "ol", "tr", "table", "blockquote", "pre",
     "h1", "h2", "h3", "h4", "h5", "h6",
 )
 _FAILED_PLACEHOLDER = "(attachment could not be converted)"
-_DEFAULT_IMAGE_NAME = "image.png"
 
 
 @dataclass(frozen=True)
@@ -82,13 +80,12 @@ def embedded_attachments(html: str) -> list[AttachmentRef]:
     refs: list[AttachmentRef] = []
     for img in BeautifulSoup(html, "lxml").find_all("img"):
         src = str(img.get("src") or "")
-        attachment_id = attachment_guid(src)
-        if not attachment_id:
+        attachment = parse_attachment_url(src)
+        if attachment is None:
             continue
-        file_name = parse_qs(urlsplit(src).query).get("fileName", [""])[0]
-        refs.append(
-            AttachmentRef(attachment_id, src, _single_line(file_name) or _DEFAULT_IMAGE_NAME)
-        )
+        # A pasted screenshot has no name; the id keeps two of them from sharing a heading.
+        name = _single_line(attachment.file_name) or f"image-{attachment.guid[:8]}.png"
+        refs.append(AttachmentRef(attachment.guid, src, name))
     return refs
 
 
@@ -99,11 +96,11 @@ def attached_files(payload: dict[str, Any]) -> list[AttachmentRef]:
         if relation.get("rel") != "AttachedFile":
             continue
         url = str(relation.get("url") or "")
-        attachment_id = attachment_guid(url)
-        if not attachment_id:
+        attachment = parse_attachment_url(url)
+        if attachment is None:
             continue
         name = _single_line(str((relation.get("attributes") or {}).get("name") or ""))
-        refs.append(AttachmentRef(attachment_id, url, name or attachment_id))
+        refs.append(AttachmentRef(attachment.guid, url, name or attachment.guid))
     return refs
 
 

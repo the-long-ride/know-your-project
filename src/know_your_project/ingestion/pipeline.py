@@ -3,6 +3,8 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from time import monotonic
 
+import httpx
+
 from know_your_project.domain.artifacts import SourceArtifact
 from know_your_project.domain.ids import ArtifactId, ProjectId
 from know_your_project.extraction.llm import ModelServerUnavailableError
@@ -257,6 +259,13 @@ class IngestionPipeline:
                         project_id=project_id,
                         artifact_id=str(item.artifact_id),
                         error_type=type(exc).__name__,
+                        # The one detail that tells a missing file from an outage; the
+                        # message itself may carry file names or URLs.
+                        status=(
+                            exc.response.status_code
+                            if isinstance(exc, httpx.HTTPStatusError)
+                            else None
+                        ),
                     )
                     processed += 1
                     await self._record_failure(

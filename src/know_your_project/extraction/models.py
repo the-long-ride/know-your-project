@@ -1,6 +1,18 @@
 from pydantic import BaseModel, Field
 
 from know_your_project.domain.artifacts import FactCandidate, Provenance
+from know_your_project.infrastructure.logging import audit
+
+MAX_SEMANTIC_CHARS = 30000
+
+
+def cap_semantic_text(text: str, artifact_id: str) -> str:
+    """The text a model is shown, cut to the most ParsedArtifact accepts."""
+    if len(text) > MAX_SEMANTIC_CHARS:
+        # Truncation silently drops knowledge, so make it visible in the audit log.
+        audit("artifact_truncated", artifact_id=artifact_id, chars=len(text))
+        return text[:MAX_SEMANTIC_CHARS]
+    return text
 
 
 class ParsedSymbol(BaseModel):
@@ -10,7 +22,7 @@ class ParsedSymbol(BaseModel):
 
 class ParsedArtifact(BaseModel):
     title: str
-    semantic_text: str = Field(max_length=30000)
+    semantic_text: str = Field(max_length=MAX_SEMANTIC_CHARS)
     symbols: list[ParsedSymbol] = Field(default_factory=list)
     provenance: Provenance
 

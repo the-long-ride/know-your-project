@@ -93,6 +93,7 @@ async def build_runtime(settings: Settings, state_path: Path) -> Runtime:
             vision_model=settings.local_vision_model,
             timeout_seconds=settings.local_llm_timeout_seconds,
             max_rows_per_sheet=settings.spreadsheet_max_rows_per_sheet,
+            convert_images=settings.document_convert_images,
         )
         if settings.document_conversion_enabled
         else None
