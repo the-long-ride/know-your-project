@@ -167,7 +167,7 @@ def test_invalid_release_pattern_is_rejected() -> None:
 
 def test_document_settings_defaults() -> None:
     settings = Settings(**_VALID_KWARGS)  # type: ignore[arg-type]
-    assert settings.document_conversion_enabled is False
+    assert settings.document_conversion_enabled is True
     assert settings.document_convert_images is True
     assert settings.local_vision_model == "qwen2.5vl:7b"
     assert settings.document_max_bytes == 20 * 1024 * 1024

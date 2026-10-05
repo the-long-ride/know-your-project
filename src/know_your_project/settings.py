@@ -149,10 +149,10 @@ class Settings(BaseModel):
         description="Seconds to wait for one extraction response.",
         json_schema_extra=_meta(MODELS),
     )
-    # Off by default: converted text is sent to the extraction model, so the
-    # redaction rules must be agreed before real data goes through it.
+    # On by default. Converted text is sent to the extraction model after redaction
+    # (extraction/converters/redaction.py), whose rules must be agreed with the AI team.
     document_conversion_enabled: bool = Field(
-        default=False,
+        default=True,
         description=(
             "Convert Excel, PDF and image files, in Git and attached to work items, "
             "to text for indexing."

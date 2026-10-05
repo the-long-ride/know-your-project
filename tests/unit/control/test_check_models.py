@@ -36,7 +36,7 @@ def _serving(*models: str) -> None:
 async def test_vision_model_is_not_required_while_conversion_is_off() -> None:
     _serving("extractor", "embedder")
 
-    check = await ControlService._check_models(_settings())
+    check = await ControlService._check_models(_settings(document_conversion_enabled=False))
 
     assert check.ok
 

@@ -180,7 +180,7 @@ Source is deterministically parsed before the local LLM receives bounded interna
 
 ## Documents, spreadsheets and images
 
-Off by default. Turn on `document_conversion_enabled` (group Documents in the settings UI or `kyp settings set document_conversion_enabled true`) and Git sync also reads these binary files, converts each to text, and sends the text through the same extraction pipeline as Markdown:
+On by default (`document_conversion_enabled`, group Documents in the settings UI; turn it off with `kyp settings set document_conversion_enabled false`). Git sync and work item sync then also read these binary files, convert each to text, and send the text through the same extraction pipeline as Markdown:
 
 - **Excel** (`.xlsx`): every visible worksheet as a Markdown table; hidden sheets are left out. Large sheets are cut at 500 rows each by default (`spreadsheet_max_rows_per_sheet`). A formula that was never calculated (a workbook written by a library, not saved by Excel) shows the formula text instead of a blank cell.
 - **PDF** (`.pdf`): the text layer, page by page. Only the first 200 pages are read. Text-layer PDFs are read with `pypdf` and scanned PDFs are OCRed with Docling, both installed only by the `documents` extra. Without Docling a scanned PDF yields a note that it has no extractable text.
@@ -196,7 +196,7 @@ Setup:
 
 1. Install the libraries: `uv sync --extra documents` locally, or build the image with `docker build --build-arg KYP_EXTRAS=documents .`. The extra includes Docling, which brings torch and makes the image several GB, and which downloads its layout and OCR model weights from the internet on first use. For an offline deployment, fetch them once with `docling-tools models download` and mount the result. Without the extra, `.pdf` and `.xlsx` files are skipped with a `document_converter_unavailable` audit event, and stay ignored.
 2. Pull a vision model: `ollama pull qwen2.5vl:7b` (or the smaller `granite3.2-vision:2b`, then set `local_vision_model`).
-3. Set `document_conversion_enabled` to `true`.
+3. Nothing to switch on: `document_conversion_enabled` is `true` by default.
 
 Converted text is passed through redaction before extraction (see [redaction.py](src/know_your_project/extraction/converters/redaction.py)), but the rules must be agreed with the AI team before enabling this on real data. Spreadsheets and screenshots routinely hold personal and commercial data. Redaction currently masks e-mail addresses, `+`-prefixed phone numbers, Norwegian and Swedish national ID numbers, and @mentions in work items. Plain-formatted local phone numbers and personal names in free text are not masked.
 
