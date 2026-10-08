@@ -101,10 +101,10 @@ The key never leaves your machine and is not a real trust anchor, so never point
 - `neo4j_user`: `neo4j`
 - `local_llm_base_url`: `http://localhost:11434/v1`, Ollama's default.
 - `local_llm_api_key`: `local`. Self-hosted servers require the header but ignore its value.
-- `local_llm_model`: `granite4.2:3b`
-- `local_embedding_model`: `granite-embedding:30m`
+- `local_llm_model`: `gemma4:e4b`
+- `local_embedding_model`: `embeddinggemma`
 - `local_llm_timeout_seconds`: `300`, per extraction request. Raise it if files fail with `ReadTimeout`.
-- `local_vision_model`: `qwen2.5vl:7b`. Only used when `document_conversion_enabled` is on.
+- `local_vision_model`: `gemma4:e4b`, the same model as extraction since it accepts images. Only used when `document_conversion_enabled` is on.
 - `document_conversion_enabled`: `true`. Excel, PDF and image conversion; set it to `false` to turn it off (see "Optional: documents, spreadsheets and images").
 - `document_convert_images`: `true`. Set it to `false` to skip image files and keep Excel and PDF conversion.
 - `document_max_bytes`: `20971520` (20 MiB). Larger files are not downloaded.
@@ -158,18 +158,18 @@ docker compose -f docker-compose.yml up -d
 Pull the two default models with Ollama:
 
 ```bash
-ollama pull granite4.2:3b
-ollama pull granite-embedding:30m
+ollama pull gemma4:e4b
+ollama pull embeddinggemma
 ```
 
-These are already the defaults, so no settings need changing. `gpt-oss:20b` and `nomic-embed-text` are valid heavier alternatives if you have the hardware; set `local_llm_model` and `local_embedding_model` to switch.
+These are already the defaults, so no settings need changing. `gemma4:e4b` also reads images when document conversion is on. `gpt-oss:20b` and `nomic-embed-text` are valid heavier alternatives if you have the hardware; set `local_llm_model` and `local_embedding_model` to switch.
 
 ### Optional: documents, spreadsheets and images
 
 Git sync can also read Excel (`.xlsx`), PDF and image (`.png`, `.jpg`, `.jpeg`) files, but only when you turn it on. Skip this unless you need it.
 
 1. Install the extra libraries: `uv sync --extra documents`. For Docker, build with `docker build --build-arg KYP_EXTRAS=documents .`; Docling pulls torch, so the image grows by several GB. `pypdf` (text-layer PDFs) and Docling (OCR of scanned PDFs) are both installed only by this extra. Without it, `.pdf` and `.xlsx` files are skipped and a `document_converter_unavailable` audit event is logged; without Docling, only PDFs with a text layer yield text.
-2. Pull a vision model for images: `ollama pull qwen2.5vl:7b`, or the smaller `ollama pull granite3.2-vision:2b` (then set `local_vision_model` to match). Every image goes to the vision model, so a repository with many icons or screenshots can stall the first sync: list those paths in `index_exclude_patterns`, or set `document_convert_images` to `false`. While images are on, the vision model must be available (the connection check reports it), otherwise the sync stops at the first image until it is. Docling downloads its model weights on first use; for an offline deployment run `docling-tools models download` once and mount the result.
+2. Images are read by `local_vision_model`, which defaults to `gemma4:e4b`, already pulled for extraction. To use a dedicated vision model instead, pull it and set `local_vision_model` to match. Every image goes to the vision model, so a repository with many icons or screenshots can stall the first sync: list those paths in `index_exclude_patterns`, or set `document_convert_images` to `false`. While images are on, the vision model must be available (the connection check reports it), otherwise the sync stops at the first image until it is. Docling downloads its model weights on first use; for an offline deployment run `docling-tools models download` once and mount the result.
 3. Nothing to switch on: `document_conversion_enabled` is `true` by default (set it to `false` to turn conversion off).
 
 Limits: two are settings in the Documents group, the spreadsheet row limit (`spreadsheet_max_rows_per_sheet`, 500 rows per sheet) and the download size limit (`document_max_bytes`, 20 MiB; larger files are not downloaded). The others are fixed in code: PDFs are cut at their first 200 pages, spreadsheets scan at most 10,000 rows and 100 columns per sheet, and at most 20 convertible attachments and embedded images are converted per work item (embedded images first; the rest are skipped and logged).

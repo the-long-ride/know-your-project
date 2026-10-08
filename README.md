@@ -44,7 +44,7 @@ flowchart LR
 
     subgraph Extraction["Extraction"]
         Parsers["Deterministic parsers<br/>(source / docs / HTML mockups)"]
-        LLM["Self-hosted semantic<br/>extraction LLM<br/>(e.g. granite4.2:3b)"]
+        LLM["Self-hosted semantic<br/>extraction LLM<br/>(e.g. gemma4:e4b)"]
     end
 
     subgraph Knowledge["Knowledge & revisions"]
@@ -184,7 +184,7 @@ On by default (`document_conversion_enabled`, group Documents in the settings UI
 
 - **Excel** (`.xlsx`): every visible worksheet as a Markdown table; hidden sheets are left out. Large sheets are cut at 500 rows each by default (`spreadsheet_max_rows_per_sheet`). A formula that was never calculated (a workbook written by a library, not saved by Excel) shows the formula text instead of a blank cell.
 - **PDF** (`.pdf`): the text layer, page by page. Only the first 200 pages are read. Text-layer PDFs are read with `pypdf` and scanned PDFs are OCRed with Docling, both installed only by the `documents` extra. Without Docling a scanned PDF yields a note that it has no extractable text.
-- **Images** (`.png`, `.jpg`, `.jpeg`): described by a local vision model (`local_vision_model`, default `qwen2.5vl:7b`).
+- **Images** (`.png`, `.jpg`, `.jpeg`): described by a local vision model (`local_vision_model`, default `gemma4:e4b`, the same model as extraction).
 
 Files larger than `document_max_bytes` (20 MiB by default) are not downloaded in full and fail with a clear error instead. Suffixes match case-insensitively, so `Diagram.PNG` counts. Work items are converted too: at most 20 convertible attachments and embedded images per work item (embedded images first), the rest are skipped and logged.
 
@@ -195,7 +195,7 @@ A work item attachment that cannot be fetched because of a network error, a time
 Setup:
 
 1. Install the libraries: `uv sync --extra documents` locally, or build the image with `docker build --build-arg KYP_EXTRAS=documents .`. The extra includes Docling, which brings torch and makes the image several GB, and which downloads its layout and OCR model weights from the internet on first use. For an offline deployment, fetch them once with `docling-tools models download` and mount the result. Without the extra, `.pdf` and `.xlsx` files are skipped with a `document_converter_unavailable` audit event, and stay ignored.
-2. Pull a vision model: `ollama pull qwen2.5vl:7b` (or the smaller `granite3.2-vision:2b`, then set `local_vision_model`).
+2. Images use `local_vision_model`, default `gemma4:e4b`, which you already pulled for extraction. To use a dedicated vision model, pull it and set `local_vision_model`.
 3. Nothing to switch on: `document_conversion_enabled` is `true` by default.
 
 Converted text is passed through redaction before extraction (see [redaction.py](src/know_your_project/extraction/converters/redaction.py)), but the rules must be agreed with the AI team before enabling this on real data. Spreadsheets and screenshots routinely hold personal and commercial data. Redaction currently masks e-mail addresses, `+`-prefixed phone numbers, Norwegian and Swedish national ID numbers, and @mentions in work items. Plain-formatted local phone numbers and personal names in free text are not masked.
@@ -224,13 +224,13 @@ The project pins `graphiti-core>=0.30.2,<0.31`, the Graphiti minor line exercise
 Semantic extraction uses an OpenAI-compatible self-hosted endpoint such as Ollama or vLLM. For a lightweight local setup, the recommended models are:
 
 ```bash
-ollama pull granite4.2:3b
-ollama pull granite-embedding:30m
+ollama pull gemma4:e4b
+ollama pull embeddinggemma
 ```
 
 These are the defaults of the `local_llm_model` and `local_embedding_model` settings.
 
-`granite4.2:3b` is the recommended lightweight default for semantic extraction when `gpt-oss:20b` is too large. `granite-embedding:30m` is the recommended lightweight embedding model. The previous examples, `gpt-oss:20b` and `nomic-embed-text`, remain valid alternatives.
+`gemma4:e4b` is the default for semantic extraction and, because it accepts images, for image reading too. `embeddinggemma` is the default embedding model. The previous examples, `gpt-oss:20b` and `nomic-embed-text`, remain valid alternatives.
 
 No external model provider is required for proprietary source processing. Azure DevOps and local LLM clients reuse long-lived HTTP transports rather than creating a new connection pool per request.
 
@@ -247,7 +247,7 @@ uv run kyp settings test                  # checks Azure DevOps, Neo4j, models, 
 
 Only credentials and trust settings must be supplied: `azdo_organization`, `azdo_project`, `azdo_token`, `azdo_webhook_secret`, `neo4j_password`, `mcp_jwt_jwks_uri`, `mcp_jwt_issuer`, and `mcp_jwt_audience`. These deliberately have no defaults, since a shipped default would be either a lookup-able shared secret or an unintended trust anchor.
 
-Service topology and local model names default to the documented local-development setup (`bolt://localhost:7687`, `http://localhost:11434/v1`, `granite4.2:3b`, `granite-embedding:30m`). See [GUIDELINE.md](GUIDELINE.md) for a step-by-step local setup; [settings.py](src/know_your_project/settings.py) is the authoritative list.
+Service topology and local model names default to the documented local-development setup (`bolt://localhost:7687`, `http://localhost:11434/v1`, `gemma4:e4b`, `embeddinggemma`). See [GUIDELINE.md](GUIDELINE.md) for a step-by-step local setup; [settings.py](src/know_your_project/settings.py) is the authoritative list.
 
 Synchronization settings:
 

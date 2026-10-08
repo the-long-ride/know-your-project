@@ -124,17 +124,17 @@ class Settings(BaseModel):
         json_schema_extra=_meta(MODELS, secret=True),
     )
     local_llm_model: str = Field(
-        default="granite4.2:3b", description="Extraction model.", json_schema_extra=_meta(MODELS)
+        default="gemma4:e4b", description="Extraction model.", json_schema_extra=_meta(MODELS)
     )
     local_embedding_model: str = Field(
-        default="granite-embedding:30m",
+        default="embeddinggemma",
         description="Embedding model.",
         json_schema_extra=_meta(MODELS),
     )
     # Read pictures (screenshots, diagrams) as text, so a vision-capable
     # model is needed; it only loads when document conversion is enabled.
     local_vision_model: str = Field(
-        default="qwen2.5vl:7b",
+        default="gemma4:e4b",
         description=(
             "Vision model that describes images, in Git and in work items, "
             "when document conversion is on."
