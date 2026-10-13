@@ -1,7 +1,9 @@
 import hashlib
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic
+from typing import Literal
 
 import httpx
 
@@ -14,8 +16,20 @@ from know_your_project.ingestion.checkpoints import SqliteCheckpointStore
 from know_your_project.ingestion.models import PendingArtifact
 from know_your_project.knowledge.interfaces import KnowledgeRepository
 from know_your_project.revisions.engine import RevisionEngine
-from know_your_project.revisions.models import Release, RevisionPlan
+from know_your_project.revisions.models import HISTORY_FLOOR, Release, RevisionPlan
 from know_your_project.revisions.store import SqliteRevisionStore
+
+
+@dataclass(frozen=True)
+class HistoryPass:
+    """A release indexed newest-first rather than on top of its predecessor.
+
+    The "baseline" is the first one, built as a full snapshot. A "backfill" is
+    an older release, filled in behind `successor`, the next newer release.
+    """
+
+    kind: Literal["baseline", "backfill"]
+    successor: Release | None = None
 
 
 class PartialReleaseSyncError(Exception):
@@ -72,6 +86,7 @@ class IngestionPipeline:
         scope: str,
         effective_at: datetime,
         release: Release | None = None,
+        successor: Release | None = None,
     ) -> RevisionPlan:
         candidates = await self._extraction.extract(artifact)
         if release is not None:
@@ -86,6 +101,19 @@ class IngestionPipeline:
         previous = await self._revision_store.get_active_facts(
             project, artifact.artifact_id, scope
         )
+        if successor is not None and release is not None:
+            return self._engine.plan_backfill(
+                project_id=project,
+                artifact_id=artifact.artifact_id,
+                active=previous,
+                history=await self._revision_store.get_history_facts(
+                    project, artifact.artifact_id
+                ),
+                current=candidates,
+                observed_at=effective_at,
+                boundary=successor.effective_at,
+                scope=scope,
+            )
         return self._engine.plan(
             project_id=project,
             artifact_id=artifact.artifact_id,
@@ -104,6 +132,7 @@ class IngestionPipeline:
         scope: str,
         effective_at: datetime,
         release: Release | None,
+        successor: Release | None = None,
     ) -> bool:
         """Plan, apply, and record one artifact's facts as a single unit.
 
@@ -122,6 +151,7 @@ class IngestionPipeline:
                 scope=scope,
                 effective_at=effective_at,
                 release=release,
+                successor=successor,
             )
         except UnsupportedArtifactError:
             # No parser for this artifact: leave its previously known facts
@@ -142,6 +172,10 @@ class IngestionPipeline:
             await self._revision_store.replace_active_facts(
                 project, artifact.artifact_id, plan.active_versions, scope
             )
+            if plan.history_versions is not None:
+                await self._revision_store.replace_history_facts(
+                    project, artifact.artifact_id, plan.history_versions
+                )
         except Exception as exc:  # noqa: BLE001 - per-artifact isolation boundary
             self._audit_artifact_failure("artifact_persist_failed", project_id, artifact, exc)
             return False
@@ -213,9 +247,14 @@ class IngestionPipeline:
         sha: str,
         artifacts: Sequence[SourceArtifact | PendingArtifact],
         release: Release | None,
+        history: HistoryPass | None = None,
     ) -> None:
         project = ProjectId(project_id)
         effective_at = release.effective_at if release else datetime.now(UTC)
+        # The first release of a newest-first pass starts at the floor, not at
+        # its own date: nothing says when its facts began.
+        fact_start = HISTORY_FLOOR if history and history.kind == "baseline" else effective_at
+        successor = history.successor if history else None
         scope = "release" if release else f"branch:{ref}"
         failures: list[ArtifactId] = []
         resumed = 0
@@ -295,8 +334,9 @@ class IngestionPipeline:
                 project_id=project_id,
                 artifact=artifact,
                 scope=scope,
-                effective_at=effective_at,
+                effective_at=fact_start if successor is None else effective_at,
                 release=release,
+                successor=successor,
             )
             processed += 1
             artifact_id = str(artifact.artifact_id)
@@ -328,7 +368,11 @@ class IngestionPipeline:
             failed=len(failures),
             elapsed=_duration(monotonic() - started),
         )
-        if release is not None:
+        if release is not None and successor is not None:
+            await self._revision_store.snapshot_release_at(
+                project, release.release_id, release.effective_at
+            )
+        elif release is not None:
             await self._revision_store.snapshot_release(project, release.release_id)
         # The checkpoint advances regardless of per-artifact failures above:
         # refusing to advance it here would mean one bad file blocks every

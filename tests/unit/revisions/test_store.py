@@ -138,3 +138,41 @@ async def test_latest_completed_release_includes_partial_ones(tmp_path) -> None:
     ready = await store.get_latest_release(ProjectId("p"))
     assert completed is not None and completed.release_id == "1.1"
     assert ready is not None and ready.release_id == "1.0"
+
+
+async def test_snapshot_release_at_keeps_only_the_facts_valid_then(tmp_path) -> None:
+    from know_your_project.domain.artifacts import Provenance
+    from know_your_project.revisions.models import HISTORY_FLOOR, FactVersion
+
+    store = SqliteRevisionStore(str(tmp_path / "state.db"))
+    await store.initialize()
+    artifact = ArtifactId("x")
+    march = datetime(2026, 3, 1, tzinfo=UTC)
+
+    def fact(value: str, start: datetime, end: datetime | None) -> FactVersion:
+        return FactVersion(
+            edge_uuid=value, artifact_id=artifact, subject="S", predicate=value, value=value,
+            confidence=1.0, valid_from=start, valid_to=end,
+            provenance=Provenance(source_kind="git", source_id="x"),
+        )
+
+    await store.replace_active_facts(
+        ProjectId("p"), artifact, [fact("now", march, None), fact("always", HISTORY_FLOOR, None)]
+    )
+    await store.replace_history_facts(ProjectId("p"), artifact, [fact("before", HISTORY_FLOOR, march)])
+
+    await store.snapshot_release_at(ProjectId("p"), ReleaseId("v1"), datetime(2026, 2, 1, tzinfo=UTC))
+
+    snapshot = await store.get_release_snapshot(ProjectId("p"), ReleaseId("v1"))
+    assert {f.value for f in snapshot} == {"always", "before"}
+
+
+async def test_release_anchors_round_trip(tmp_path) -> None:
+    store = SqliteRevisionStore(str(tmp_path / "state.db"))
+    await store.initialize()
+    await store.add_release_anchor(ProjectId("p"), ReleaseId("v2"), "baseline")
+    await store.add_release_anchor(ProjectId("p"), ReleaseId("v1"), "backfill")
+    await store.add_release_anchor(ProjectId("p"), ReleaseId("v2"), "baseline")  # idempotent
+
+    assert await store.get_release_anchors(ProjectId("p")) == {"v2": "baseline", "v1": "backfill"}
+    assert await store.get_release_anchors(ProjectId("other")) == {}

@@ -72,9 +72,9 @@ class Settings(BaseModel):
         description="Regex, matched against the full ref name, for release tags.",
         json_schema_extra=_meta(SYNC),
     )
-    # How many of the newest releases, by commit date, to index. The oldest
-    # of them is backfilled in full, each newer one diffed against the last;
-    # older releases are ignored.
+    # How many of the newest releases, by commit date, to index. A first sync
+    # indexes the newest in full and fills the older ones in behind it; older
+    # releases than the window are ignored.
     azdo_release_limit: int = Field(
         default=5,
         ge=1,

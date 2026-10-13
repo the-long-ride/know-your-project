@@ -229,7 +229,8 @@ async def test_reconcile_refs_continues_past_a_partially_failed_release() -> Non
     checkpoints = AsyncMock()
     checkpoints.get.return_value = None
     svc = ReconciliationService(
-        client=client, checkpoints=checkpoints, pipeline=AsyncMock(), revision_store=AsyncMock()
+        client=client, checkpoints=checkpoints, pipeline=AsyncMock(),
+        revision_store=_store_with_releases(),
     )
     calls: list[str] = []
 
@@ -242,6 +243,18 @@ async def test_reconcile_refs_continues_past_a_partially_failed_release() -> Non
     await svc.reconcile_refs("p", "r", set())
 
     assert calls == ["refs/tags/1.00", "refs/tags/1.01"]
+
+
+def _store_with_releases() -> AsyncMock:
+    """A revision store that already holds a release and no newest-first
+    anchors: releases are indexed oldest first, each on top of the last."""
+    store = AsyncMock()
+    store.get_release_anchors.return_value = {}
+    store.get_latest_release.return_value = Release(
+        project_id="p", release_id="0.1", tag="0.1", commit_sha="a" * 40,
+        effective_at=datetime(2020, 1, 1, tzinfo=UTC),
+    )
+    return store
 
 
 def _dated_client(tags: dict[str, str], branches: tuple[str, ...] = ()) -> AsyncMock:
@@ -268,7 +281,8 @@ async def test_reconcile_refs_syncs_only_the_newest_releases_oldest_first() -> N
         "Sprint169": "2023-08-25",
     }, branches=("refs/heads/master",))
     svc = ReconciliationService(
-        client=client, checkpoints=AsyncMock(), pipeline=AsyncMock(), revision_store=AsyncMock(),
+        client=client, checkpoints=AsyncMock(), pipeline=AsyncMock(),
+        revision_store=_store_with_releases(),
         release_tag_pattern=re.compile(r"refs/tags/v?\d+(\.\d+){1,2}"), release_limit=2,
     )
     synced: list[str] = []

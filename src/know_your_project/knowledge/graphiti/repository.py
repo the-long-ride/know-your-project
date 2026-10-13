@@ -8,7 +8,12 @@ from graphiti_core.utils.datetime_utils import utc_now
 from know_your_project.domain.queries import KnowledgeQuery
 from know_your_project.infrastructure.logging import audit
 from know_your_project.knowledge.dto import KnowledgeResult, SafeProvenance
-from know_your_project.revisions.models import GraphMutation, InvalidateFact, UpsertFact
+from know_your_project.revisions.models import (
+    GraphMutation,
+    InvalidateFact,
+    RebaseFact,
+    UpsertFact,
+)
 
 from .ids import entity_uuid
 from .temporal import temporal_filters
@@ -42,6 +47,13 @@ class GraphitiKnowledgeRepository:
                 await edge.load_fact_embedding(self._graphiti.driver)
                 edge.invalid_at = mutation.invalid_at
                 edge.expired_at = utc_now()
+                await edge.save(self._graphiti.driver)
+                continue
+
+            if isinstance(mutation, RebaseFact):
+                edge = await self._get_edge(mutation.edge_uuid)
+                await edge.load_fact_embedding(self._graphiti.driver)
+                edge.valid_at = mutation.valid_from
                 await edge.save(self._graphiti.driver)
                 continue
 

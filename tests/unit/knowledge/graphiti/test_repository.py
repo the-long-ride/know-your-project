@@ -10,7 +10,7 @@ from know_your_project.domain.artifacts import Provenance
 from know_your_project.domain.ids import ArtifactId, ProjectId
 from know_your_project.domain.queries import KnowledgeQuery
 from know_your_project.knowledge.graphiti.repository import GraphitiKnowledgeRepository
-from know_your_project.revisions.models import FactVersion, InvalidateFact, UpsertFact
+from know_your_project.revisions.models import FactVersion, InvalidateFact, RebaseFact, UpsertFact
 
 
 def _fact(**overrides: object) -> FactVersion:
@@ -63,6 +63,24 @@ async def test_invalidation_loads_the_stored_embedding_before_saving() -> None:
     )
 
     edge.load_fact_embedding.assert_awaited_once_with(graphiti.driver)
+    assert order == ["load", "save"]
+
+
+async def test_rebase_moves_the_start_of_an_edge_and_loads_its_embedding_first() -> None:
+    graphiti = AsyncMock()
+    graphiti.driver = object()
+    repo = GraphitiKnowledgeRepository(graphiti)
+    order: list[str] = []
+    edge = AsyncMock()
+    edge.valid_at = datetime(1970, 1, 1, tzinfo=UTC)
+    edge.load_fact_embedding.side_effect = lambda driver: order.append("load")
+    edge.save.side_effect = lambda driver: order.append("save")
+    repo._get_edge = AsyncMock(return_value=edge)  # type: ignore[method-assign]
+    start = datetime(2026, 3, 1, tzinfo=UTC)
+
+    await repo.apply("payments", [RebaseFact(edge_uuid="edge-1", valid_from=start)])
+
+    assert edge.valid_at == start
     assert order == ["load", "save"]
 
 

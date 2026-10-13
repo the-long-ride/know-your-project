@@ -38,6 +38,18 @@ class SqliteRevisionStore:
             CREATE TABLE IF NOT EXISTS release_environments (
               project TEXT NOT NULL, release_id TEXT NOT NULL, environment TEXT NOT NULL,
               PRIMARY KEY(project, release_id, environment));
+            -- Closed versions of release-scope facts, written only when older
+            -- releases are filled in behind newer ones (see plan_backfill).
+            -- Forward indexing never reads or writes this table.
+            CREATE TABLE IF NOT EXISTS history_facts (
+              project TEXT NOT NULL, artifact_id TEXT NOT NULL,
+              edge_uuid TEXT NOT NULL, fact_json TEXT NOT NULL,
+              PRIMARY KEY(project, artifact_id, edge_uuid));
+            -- Releases indexed newest-first: 'baseline' (the first, a full
+            -- snapshot) and 'backfill' (filled in behind it, newest to oldest).
+            CREATE TABLE IF NOT EXISTS release_anchors (
+              project TEXT NOT NULL, release_id TEXT NOT NULL, kind TEXT NOT NULL,
+              PRIMARY KEY(project, release_id));
             CREATE INDEX IF NOT EXISTS idx_releases_latest_ready
               ON releases(project, status, effective_at DESC);
             """)
@@ -190,6 +202,89 @@ class SqliteRevisionStore:
                 [(str(project), str(release_id), row[0], row[1]) for row in rows],
             )
             await db.commit()
+
+    async def snapshot_release_at(
+        self, project: ProjectId, release_id: ReleaseId, at: datetime
+    ) -> None:
+        """Snapshot the release-scope facts that were valid at `at`.
+
+        For a release filled in behind newer ones: unlike snapshot_release, the
+        current facts are not all valid then, and some past ones are.
+        """
+        async with aiosqlite.connect(self._path) as db:
+            cur = await db.execute(
+                "SELECT edge_uuid,fact_json FROM active_facts WHERE project=? AND scope='release'",
+                (str(project),),
+            )
+            rows = list(await cur.fetchall())
+            cur = await db.execute(
+                "SELECT edge_uuid,fact_json FROM history_facts WHERE project=?",
+                (str(project),),
+            )
+            rows += await cur.fetchall()
+            valid = []
+            for edge_uuid, fact_json in rows:
+                fact = FactVersion.model_validate(json.loads(fact_json))
+                if fact.valid_from <= at and (fact.valid_to is None or fact.valid_to > at):
+                    valid.append((str(project), str(release_id), edge_uuid, fact_json))
+            await db.execute(
+                "DELETE FROM release_snapshots WHERE project=? AND release_id=?",
+                (str(project), str(release_id)),
+            )
+            await db.executemany(
+                "INSERT INTO release_snapshots(project,release_id,edge_uuid,fact_json) VALUES(?,?,?,?)",
+                valid,
+            )
+            await db.commit()
+
+    async def get_history_facts(
+        self, project: ProjectId, artifact_id: ArtifactId
+    ) -> list[FactVersion]:
+        async with aiosqlite.connect(self._path) as db:
+            cur = await db.execute(
+                "SELECT fact_json FROM history_facts WHERE project=? AND artifact_id=?",
+                (str(project), str(artifact_id)),
+            )
+            rows = await cur.fetchall()
+        return [FactVersion.model_validate(json.loads(row[0])) for row in rows]
+
+    async def replace_history_facts(
+        self, project: ProjectId, artifact_id: ArtifactId, facts: list[FactVersion]
+    ) -> None:
+        async with aiosqlite.connect(self._path) as db:
+            await db.execute(
+                "DELETE FROM history_facts WHERE project=? AND artifact_id=?",
+                (str(project), str(artifact_id)),
+            )
+            await db.executemany(
+                "INSERT INTO history_facts(project,artifact_id,edge_uuid,fact_json) VALUES(?,?,?,?)",
+                [
+                    (str(project), str(artifact_id), f.edge_uuid, f.model_dump_json())
+                    for f in facts
+                ],
+            )
+            await db.commit()
+
+    async def add_release_anchor(
+        self, project: ProjectId, release_id: ReleaseId, kind: str
+    ) -> None:
+        if kind not in {"baseline", "backfill"}:
+            raise ValueError(kind)
+        async with aiosqlite.connect(self._path) as db:
+            await db.execute(
+                "INSERT OR IGNORE INTO release_anchors VALUES(?,?,?)",
+                (str(project), str(release_id), kind),
+            )
+            await db.commit()
+
+    async def get_release_anchors(self, project: ProjectId) -> dict[str, str]:
+        """Release id -> 'baseline' or 'backfill', for the releases indexed newest-first."""
+        async with aiosqlite.connect(self._path) as db:
+            cur = await db.execute(
+                "SELECT release_id,kind FROM release_anchors WHERE project=?", (str(project),)
+            )
+            rows = await cur.fetchall()
+        return {release_id: kind for release_id, kind in rows}
 
     async def get_release_snapshot(
         self, project: ProjectId, release_id: ReleaseId

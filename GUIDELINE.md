@@ -114,7 +114,7 @@ The key never leaves your machine and is not a real trust anchor, so never point
 - `azdo_repositories`: empty, which disables Git sync. Set it to comma-separated repo IDs or names to enable it.
 - `azdo_environments`: `PROD:refs/heads/main:release`, a single production environment (see below). Use your real default branch, e.g. `refs/heads/master`.
 - `azdo_release_tag_pattern`: `refs/tags/v?\d+(\.\d+){1,2}`. It matches final version tags only (`1.01`, `3.244.0`), not `-alpha`/`-beta`/`-rc` builds or sprint/feature tags.
-- `azdo_release_limit`: `5`. Only the newest 5 releases by commit date are indexed. The oldest of them is backfilled in full, and each newer one is diffed against the one before.
+- `azdo_release_limit`: `5`. Only the newest 5 releases by commit date are indexed. On a first sync the newest is indexed in full first, so the latest knowledge is queryable as soon as it finishes, then the older ones are filled in behind it, newest to oldest, from the files that differ. After that, each new release is diffed against its predecessor.
 - `azdo_work_item_types`: `Product Backlog Item,User Story,Bug`
 - `reconciliation_interval_seconds`: `300`. How often the background sync runs while `kyp serve` is running.
 - `index_exclude_patterns`: empty. Extra comma-separated globs of paths never to index, on top of the built-in list of vendored and generated files.

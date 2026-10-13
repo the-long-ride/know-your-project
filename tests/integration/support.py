@@ -12,7 +12,13 @@ from know_your_project.ingestion.reconciliation import ReconciliationService
 from know_your_project.knowledge.dto import KnowledgeResult, SafeProvenance
 from know_your_project.mcp.tools import KnowledgeTools
 from know_your_project.revisions.engine import RevisionEngine
-from know_your_project.revisions.models import FactVersion, InvalidateFact, Release, UpsertFact
+from know_your_project.revisions.models import (
+    FactVersion,
+    InvalidateFact,
+    RebaseFact,
+    Release,
+    UpsertFact,
+)
 from know_your_project.revisions.queries import ReleaseQueryService
 from know_your_project.revisions.store import SqliteRevisionStore
 from know_your_project.security.authorization import AuthorizationService
@@ -33,6 +39,10 @@ class MemoryKnowledgeRepository:
                 )
             elif isinstance(mutation, UpsertFact):
                 facts[mutation.fact.edge_uuid] = mutation.fact
+            elif isinstance(mutation, RebaseFact):
+                facts[mutation.edge_uuid] = facts[mutation.edge_uuid].model_copy(
+                    update={"valid_from": mutation.valid_from}
+                )
             else:
                 raise TypeError(type(mutation))
 

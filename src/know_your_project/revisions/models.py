@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -21,6 +21,13 @@ def _require_timezone_aware_or_none(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     return _require_timezone_aware(value)
+
+
+# Facts of the release that is indexed first are valid "since the beginning":
+# nothing is known about when they began, only that they hold at that release.
+# Older releases are filled in later by moving this start forward for the
+# facts that changed in between, so the files that never changed need no work.
+HISTORY_FLOOR = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 class Release(BaseModel):
@@ -73,9 +80,24 @@ class InvalidateFact(BaseModel):
     _validate_invalid_at = field_validator("invalid_at")(_require_timezone_aware)
 
 
-GraphMutation = UpsertFact | InvalidateFact
+class RebaseFact(BaseModel):
+    """Move the start of an existing fact's validity, used when history is
+    filled in behind a release that was indexed first."""
+
+    kind: Literal["rebase"] = "rebase"
+    edge_uuid: str
+    valid_from: datetime
+
+    _validate_valid_from = field_validator("valid_from")(_require_timezone_aware)
+
+
+GraphMutation = UpsertFact | InvalidateFact | RebaseFact
 
 
 class RevisionPlan(BaseModel):
     mutations: list[GraphMutation]
     active_versions: list[FactVersion]
+    # Closed versions of an artifact, only set by a back-fill plan: its
+    # complete set replaces what is stored. None for a forward plan, which
+    # never touches history.
+    history_versions: list[FactVersion] | None = None

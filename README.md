@@ -262,7 +262,7 @@ Synchronization settings:
   - The setting defaults to `PROD:refs/heads/main:release`.
   - The first entry is the default environment for queries that name none.
 - `azdo_release_tag_pattern`: regex, matched against the full ref name, for tags treated as software releases. Defaults to `refs/tags/v?\d+(\.\d+){1,2}`: final versions only, no pre-release builds.
-- `azdo_release_limit`: how many of the newest releases, by commit date, to index. Defaults to `5`. The oldest in the window is backfilled in full, and each newer one is diffed against its predecessor.
+- `azdo_release_limit`: how many of the newest releases, by commit date, to index. Defaults to `5`. On a first sync the newest is indexed in full first, so the latest knowledge is queryable as soon as it finishes, then the older ones are filled in behind it, newest to oldest, from the files that differ. After that, each new release is diffed against its predecessor.
 - `azdo_work_item_types`: comma-separated work-item types to reconcile. Defaults to Product Backlog Item, User Story, and Bug.
 - `reconciliation_interval_seconds`: periodic reconciliation interval while serving. Defaults to 300 seconds.
 - `index_exclude_patterns`: extra comma-separated path globs never to index, on top of the built-in list of vendored and generated files.

@@ -35,7 +35,11 @@ from know_your_project.ingestion.azure_devops.mapper import (
 from know_your_project.ingestion.checkpoints import SqliteCheckpointStore
 from know_your_project.ingestion.exclusions import DEFAULT_EXCLUDED_PATTERNS, is_excluded
 from know_your_project.ingestion.models import GitRef, PendingArtifact, blob_fingerprint
-from know_your_project.ingestion.pipeline import IngestionPipeline, PartialReleaseSyncError
+from know_your_project.ingestion.pipeline import (
+    HistoryPass,
+    IngestionPipeline,
+    PartialReleaseSyncError,
+)
 from know_your_project.revisions.models import Release
 from know_your_project.revisions.store import SqliteRevisionStore
 
@@ -57,6 +61,10 @@ _MAX_ATTACHMENTS_PER_WORK_ITEM = 20
 ArtifactKind = Literal["source", "document", "html"]
 # Where failed attachment downloads are counted, in the same table as failed files.
 _ATTACHMENT_FAILURES = "attachments"
+
+
+def _parse_commit_date(raw: object) -> datetime:
+    return datetime.fromisoformat(str(raw)) if raw else datetime.now(UTC)
 
 
 class TransientAttachmentError(Exception):
@@ -579,12 +587,14 @@ class ReconciliationService:
         pattern = self._release_tag_pattern
         return pattern is None or pattern.fullmatch(ref) is not None
 
-    async def _release_window(self, repository: str, tags: list[GitRef]) -> list[GitRef]:
-        """The newest release tags by commit date, oldest first.
+    async def _release_window(
+        self, repository: str, tags: list[GitRef]
+    ) -> list[tuple[str, GitRef]]:
+        """The newest release tags as (commit date, tag), oldest first.
 
-        Oldest first because each release is diffed against the one before
-        it, so they must be built in order. Commit date, not name: names sort
-        3.24.0 after 3.238.0.
+        Commit date, not name: names sort 3.24.0 after 3.238.0. Releases that
+        build on a predecessor go in this order; a first sync instead builds
+        the newest and fills the older ones in behind it (_reconcile_releases).
         """
         semaphore = asyncio.Semaphore(8)
 
@@ -599,7 +609,7 @@ class ReconciliationService:
         )
         if self._release_limit is not None:
             ordered = ordered[-self._release_limit:]
-        return [tag for _, _, tag in ordered]
+        return [(date, tag) for date, _, tag in ordered]
 
     async def reconcile_refs(
         self,
@@ -613,19 +623,170 @@ class ReconciliationService:
             repository,
             [ref for ref in refs if ref.name not in tracked_refs and self._is_release(ref.name)],
         )
-        for ref in [*branches, *releases]:
-            known = await self._checkpoints.get(project, repository, ref.name)
-            try:
-                # Called even when the checkpoint matches: sync_ref returns at
-                # once unless the ref has failed files left to retry.
-                await self.sync_ref(project, repository, ref.name, known, ref.object_id)
-            except PartialReleaseSyncError as exc:
-                # Its good files are applied and its failures are recorded for
-                # retry; one bad file must not block every later ref.
-                audit(
-                    "release_sync_incomplete",
-                    project_id=project,
-                    repository=repository,
-                    ref=ref.name,
-                    error=str(exc),
+        for ref in branches:
+            await self._reconcile_one(project, repository, ref)
+        await self._reconcile_releases(project, repository, releases)
+
+    async def _reconcile_one(self, project: str, repository: str, ref: GitRef) -> None:
+        known = await self._checkpoints.get(project, repository, ref.name)
+        try:
+            # Called even when the checkpoint matches: sync_ref returns at
+            # once unless the ref has failed files left to retry.
+            await self.sync_ref(project, repository, ref.name, known, ref.object_id)
+        except PartialReleaseSyncError as exc:
+            self._audit_incomplete(project, repository, ref, exc)
+
+    @staticmethod
+    def _audit_incomplete(
+        project: str, repository: str, ref: GitRef, error: PartialReleaseSyncError
+    ) -> None:
+        # Its good files are applied and its failures are recorded for retry;
+        # one bad file must not block every later ref.
+        audit(
+            "release_sync_incomplete",
+            project_id=project,
+            repository=repository,
+            ref=ref.name,
+            error=str(error),
+        )
+
+    async def _reconcile_releases(
+        self, project: str, repository: str, window: list[tuple[str, GitRef]]
+    ) -> None:
+        """Index the release window.
+
+        A first sync builds the newest release as a full snapshot, so the
+        latest knowledge is queryable as soon as that finishes, then fills in
+        the older ones behind it, newest to oldest. Once any release exists,
+        new ones build on their predecessor as usual (older ones already in
+        place are never rebuilt), and an interrupted fill-in resumes.
+        """
+        store = self._revision_store
+        baseline = (
+            await self._baseline_index(project, repository, window) if store is not None else None
+        )
+        if baseline is None:
+            for _, ref in window:
+                await self._reconcile_one(project, repository, ref)
+            return
+
+        def release_id(index: int) -> ReleaseId:
+            return ReleaseId(window[index][1].name.removeprefix("refs/tags/"))
+
+        def successor(index: int) -> Release:
+            raw, ref = window[index]
+            return Release(
+                project_id=ProjectId(project),
+                release_id=release_id(index),
+                tag=release_id(index),
+                commit_sha=ref.object_id,
+                effective_at=_parse_commit_date(raw),
+            )
+
+        await self._sync_history_ref(
+            project, repository, window[baseline][1], kind="baseline",
+            predecessor=release_id(baseline - 1) if baseline > 0 else None, successor=None,
+        )
+        for _, ref in window[baseline + 1:]:
+            await self._reconcile_one(project, repository, ref)
+        for index in range(baseline - 1, -1, -1):
+            await self._sync_history_ref(
+                project, repository, window[index][1], kind="backfill",
+                predecessor=release_id(index - 1) if index > 0 else None,
+                successor=successor(index + 1),
+            )
+
+    async def _baseline_index(
+        self, project: str, repository: str, window: list[tuple[str, GitRef]]
+    ) -> int | None:
+        """Where the release indexed first sits in the window, or None to index
+        in order, oldest first."""
+        store = self._revision_store
+        assert store is not None
+        project_id = ProjectId(project)
+        anchors = await store.get_release_anchors(project_id)
+        for index, (_, ref) in enumerate(window):
+            if anchors.get(ref.name.removeprefix("refs/tags/")) == "baseline":
+                return index
+        if any(kind == "baseline" for kind in anchors.values()):
+            # Its tag has left the window: only newer releases remain.
+            return None
+        # One release has nothing to fill in behind it.
+        if len(window) > 1 and await store.get_latest_release(
+            project_id, include_partial=True
+        ) is None:
+            return len(window) - 1
+        return None
+
+    async def _sync_history_ref(
+        self,
+        project: str,
+        repository: str,
+        ref: GitRef,
+        *,
+        kind: Literal["baseline", "backfill"],
+        predecessor: ReleaseId | None,
+        successor: Release | None,
+    ) -> None:
+        """Index a release newest-first: the baseline in full, an older one as
+        the difference to its (already indexed) successor.
+
+        The predecessor is fixed by the window rather than by what is indexed
+        so far, so release comparisons work once the older release is in.
+        """
+        store = self._revision_store
+        assert store is not None
+        known = await self._checkpoints.get(project, repository, ref.name)
+        retry: frozenset[str] = frozenset()
+        if known == ref.object_id:
+            retry = await self._checkpoints.retryable_failures(
+                project, repository, ref.name, max_attempts=_MAX_ATTEMPTS
+            )
+            if not retry:
+                return
+        project_id = ProjectId(project)
+        tag = ref.name.removeprefix("refs/tags/")
+        commit = await self._client.get_commit(repository, ref.object_id)
+        release = Release(
+            project_id=project_id,
+            release_id=ReleaseId(tag),
+            tag=tag,
+            commit_sha=ref.object_id,
+            effective_at=_parse_commit_date((commit.get("committer") or {}).get("date")),
+            predecessor=predecessor,
+        )
+        await store.save_release(release)
+        await store.add_release_anchor(project_id, release.release_id, kind)
+        await store.set_release_status(project_id, release.release_id, "indexing")
+        try:
+            if retry:
+                artifacts = await self.collect_retry_artifacts(
+                    project, repository, ref.name, ref.object_id, retry
                 )
+            elif successor is None:
+                artifacts = await self.collect_full_artifacts(project, repository, ref.object_id)
+            else:
+                # Base is the newer release, so the diff says what the older one
+                # looked like for every file that differs.
+                artifacts = await self.collect_git_artifacts(
+                    project, repository, successor.commit_sha, ref.object_id
+                )
+            await self._pipeline.persist(
+                project_id=project,
+                repository_name=repository,
+                ref=ref.name,
+                sha=ref.object_id,
+                artifacts=artifacts,
+                release=release,
+                history=HistoryPass(kind, successor),
+            )
+        except PartialReleaseSyncError as exc:
+            await store.set_release_status(project_id, release.release_id, "partial")
+            await self._record_release_environments(project, repository, release)
+            self._audit_incomplete(project, repository, ref, exc)
+            return
+        except Exception:
+            await store.set_release_status(project_id, release.release_id, "failed")
+            raise
+        await store.set_release_status(project_id, release.release_id, "ready")
+        await self._record_release_environments(project, repository, release)
