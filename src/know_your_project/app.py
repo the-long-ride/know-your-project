@@ -7,7 +7,11 @@ from typing import Any, cast
 from graphiti_core import Graphiti
 from mcp.server import MCPServer
 
-from know_your_project.extraction.converters import DocumentConverters, default_converters
+from know_your_project.extraction.converters import (
+    DocumentConverters,
+    Redactor,
+    default_converters,
+)
 from know_your_project.extraction.llm import LocalKnowledgeExtractor
 from know_your_project.extraction.parsers import default_parsers
 from know_your_project.extraction.service import ExtractionService
@@ -70,8 +74,12 @@ async def build_runtime(settings: Settings, state_path: Path) -> Runtime:
         model=settings.local_llm_model,
         timeout_seconds=settings.local_llm_timeout_seconds,
     )
+    redactor = Redactor(
+        mask_secrets=not settings.collect_secrets,
+        mask_user_info=not settings.collect_user_info,
+    )
     extraction = ExtractionService(
-        default_parsers(resource_classes=settings.resource_classes), extractor
+        default_parsers(resource_classes=settings.resource_classes), extractor, redactor
     )
     pipeline = IngestionPipeline(
         extraction=extraction,
@@ -94,6 +102,7 @@ async def build_runtime(settings: Settings, state_path: Path) -> Runtime:
             timeout_seconds=settings.local_llm_timeout_seconds,
             max_rows_per_sheet=settings.spreadsheet_max_rows_per_sheet,
             convert_images=settings.document_convert_images,
+            redactor=redactor,
         )
         if settings.document_conversion_enabled
         else None
@@ -109,6 +118,7 @@ async def build_runtime(settings: Settings, state_path: Path) -> Runtime:
         release_limit=settings.azdo_release_limit,
         excluded_patterns=(*DEFAULT_EXCLUDED_PATTERNS, *settings.exclude_patterns),
         converters=converters,
+        redactor=redactor,
     )
     revisions = ReleaseQueryService(repository, revision_store, environments)
     authorization = AuthorizationService()

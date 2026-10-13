@@ -7,7 +7,7 @@ from bs4 import BeautifulSoup
 
 from know_your_project.domain.artifacts import SourceArtifact
 from know_your_project.domain.ids import ArtifactId, ProjectId
-from know_your_project.extraction.converters import redact
+from know_your_project.extraction.converters import Redactor
 from know_your_project.ingestion.azure_devops.attachment_ids import parse_attachment_url
 
 _BLOCK_TAGS = (
@@ -43,12 +43,13 @@ def _changed_at(fields: dict[str, Any]) -> datetime:
     return datetime.now(UTC)
 
 
-def html_to_text(html: str) -> str:
+def html_to_text(html: str, *, mask_mentions: bool = True) -> str:
     """Strip Azure DevOps rich-text HTML to plain text, keeping block and <br> breaks."""
     soup = BeautifulSoup(html, "lxml")
-    # An @mention renders the person's display name, which is personal data.
-    for mention in soup.find_all("a", attrs={"data-vss-mention": True}):
-        mention.replace_with("[mention]")
+    if mask_mentions:
+        # An @mention renders the person's display name, which is personal data.
+        for mention in soup.find_all("a", attrs={"data-vss-mention": True}):
+            mention.replace_with("[mention]")
     # get_text("\n") would split inline markup such as <b>Retry</b> failed across
     # lines, so line breaks are inserted explicitly only where HTML implies them.
     for br in soup.find_all("br"):
@@ -129,25 +130,30 @@ def work_item_artifact(
     comments: Sequence[str] = (),
     images: Sequence[ConvertedAttachment] = (),
     attachments: Sequence[ConvertedAttachment] = (),
+    redactor: Redactor | None = None,
 ) -> SourceArtifact:
+    redactor = redactor or Redactor()
+
+    def text(html: str) -> str:
+        return html_to_text(html, mask_mentions=redactor.mask_user_info)
+
     f = cast(dict[str, Any], payload["fields"])
     header = "\n".join([
         f"type: {f.get('System.WorkItemType') or ''}",
         f"title: {f.get('System.Title') or ''}",
         f"state: {f.get('System.State') or ''}",
     ])
-    comment_bullets = [_comment_bullet(t) for t in (html_to_text(c) for c in comments) if t]
+    comment_bullets = [_comment_bullet(t) for t in (text(c) for c in comments) if t]
     sections = [
-        _section("Description", html_to_text(f.get("System.Description") or "")),
+        _section("Description", text(f.get("System.Description") or "")),
         _section(
-            "Acceptance criteria",
-            html_to_text(f.get("Microsoft.VSTS.Common.AcceptanceCriteria") or ""),
+            "Acceptance criteria", text(f.get("Microsoft.VSTS.Common.AcceptanceCriteria") or "")
         ),
         _section("Comments", "\n".join(comment_bullets)),
         _section("Images", _attachments_body(images)),
         _section("Attachments", _attachments_body(attachments)),
     ]
-    content = redact("\n\n".join([header, *(s for s in sections if s)]))
+    content = redactor("\n\n".join([header, *(s for s in sections if s)]))
     return SourceArtifact(
         project_id=project_id,
         artifact_id=ArtifactId(f"work-item:{payload['id']}"),

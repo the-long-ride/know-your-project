@@ -198,7 +198,12 @@ Setup:
 2. Images use `local_vision_model`, default `gemma4:e4b`, which you already pulled for extraction. To use a dedicated vision model, pull it and set `local_vision_model`.
 3. Nothing to switch on: `document_conversion_enabled` is `true` by default.
 
-Converted text is passed through redaction before extraction (see [redaction.py](src/know_your_project/extraction/converters/redaction.py)), but the rules must be agreed with the AI team before enabling this on real data. Spreadsheets and screenshots routinely hold personal and commercial data. Redaction currently masks e-mail addresses, `+`-prefixed phone numbers, Norwegian and Swedish national ID numbers, and @mentions in work items. Plain-formatted local phone numbers and personal names in free text are not masked.
+All text is passed through redaction before it is cached, sent to the extraction model or embedded (see [redaction.py](src/know_your_project/extraction/converters/redaction.py)), but the rules must be agreed with the AI team before using this on real data. Spreadsheets and screenshots routinely hold personal and commercial data. Two settings in the Privacy group control it, and both default to `false`, which means masked:
+
+- `collect_secrets`: private keys, JWTs, provider tokens (AWS, GitHub, Slack, `sk-`), Azure DevOps personal access tokens, `Bearer` tokens, and the value of `password=`, `apiKey:`, `AccountKey=`, `token=` and similar pairs.
+- `collect_user_info`: e-mail addresses, `+`-prefixed phone numbers, Norwegian and Swedish national ID numbers, and @mentions in work items.
+
+Set one to `true` only when that information is meant to be indexed. Plain-formatted local phone numbers and personal names in free text are not masked, and Azure DevOps identity fields (assigned to, created by, comment authors) are never collected. A setting change applies to content processed from then on; see "Applying this to existing data" for re-reading what is already indexed.
 
 ### Applying this to existing data
 

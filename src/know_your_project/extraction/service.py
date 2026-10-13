@@ -1,6 +1,7 @@
 import re
 
 from know_your_project.domain.artifacts import FactCandidate, SourceArtifact
+from know_your_project.extraction.converters import Redactor
 from know_your_project.extraction.llm import LocalKnowledgeExtractor
 from know_your_project.extraction.models import DeterministicFacts
 from know_your_project.extraction.parsers.base import ArtifactParser
@@ -74,9 +75,15 @@ class UnsupportedArtifactError(Exception):
 
 
 class ExtractionService:
-    def __init__(self, parsers: list[ArtifactParser], extractor: LocalKnowledgeExtractor) -> None:
+    def __init__(
+        self,
+        parsers: list[ArtifactParser],
+        extractor: LocalKnowledgeExtractor,
+        redactor: Redactor | None = None,
+    ) -> None:
         self._parsers = parsers
         self._extractor = extractor
+        self._redactor = redactor or Redactor()
 
     async def extract(self, artifact: SourceArtifact) -> list[FactCandidate]:
         if artifact.deleted:
@@ -95,5 +102,11 @@ class ExtractionService:
             # text (which by definition appears verbatim in the file).
             # Deterministic parsers are responsible for never emitting paths.
             return parsed.facts
+        # The last point before the text reaches a model, so whatever a parser or an
+        # earlier step let through (source files and Markdown are not converted) is
+        # still masked. Deterministic facts above are read from structure, not text.
+        parsed = parsed.model_copy(
+            update={"semantic_text": self._redactor(parsed.semantic_text)}
+        )
         facts = await self._extractor.extract(parsed)
         return [fact for fact in facts if _is_safe_fact(fact, artifact)]

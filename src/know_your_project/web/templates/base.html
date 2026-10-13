@@ -10,7 +10,7 @@
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="{{ path_for('dashboard') if user else path_for('login') }}">Know Your Project</a>
+    <a class="brand" href="{{ path_for('dashboard') if user else path_for('login') }}"><span class="brand-mark" aria-hidden="true"></span>Know Your Project</a>
     {% if user %}
     <nav aria-label="Main">
       <a href="{{ path_for('dashboard') }}" {% if active == 'dashboard' %}aria-current="page"{% endif %}>Dashboard</a>
@@ -21,7 +21,8 @@
     </nav>
     <form class="logout" method="post" action="{{ path_for('logout') }}">
       <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
-      <span class="muted">{{ user }}</span>
+      <span class="avatar" aria-hidden="true">{{ user[:1] }}</span>
+      <span class="name">{{ user }}</span>
       <button type="submit" class="link">Log out</button>
     </form>
     {% endif %}

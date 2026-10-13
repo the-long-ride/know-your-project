@@ -30,11 +30,19 @@
 
 {% if errors.get('settings') %}<p class="flash flash-error" role="alert">{{ errors.get('settings') }}</p>{% endif %}
 
+<div class="settings-layout">
+<nav class="toc" aria-label="Setting groups">
+  {% for group, fields in groups %}
+  {% set bad = fields | selectattr('name', 'in', problems) | list | length %}
+  <a href="#g-{{ loop.index }}">{{ group }}{% if bad %}<span class="count" title="{{ bad }} to fix">{{ bad }}</span>{% endif %}</a>
+  {% endfor %}
+</nav>
 <form method="post" action="{{ path_for('settings_save') }}" class="settings" novalidate>
   <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
   {% for group, fields in groups %}
-  <fieldset class="card">
+  <fieldset class="card" id="g-{{ loop.index }}">
     <legend>{{ group }}</legend>
+    <div class="fields">
     {% for field in fields %}
     <div class="field{% if errors.get(field.name) %} has-error{% endif %}">
       <label for="f-{{ field.name }}">
@@ -59,6 +67,7 @@
       {% elif problems.get(field.name) %}<p class="error">{{ problems.get(field.name) }}</p>{% endif %}
     </div>
     {% endfor %}
+    </div>
   </fieldset>
   {% endfor %}
   <div class="actions sticky">
@@ -66,6 +75,7 @@
     <button type="submit" name="action" value="save_restart">Save and restart MCP</button>
   </div>
 </form>
+</div>
 
 <form method="post" action="{{ path_for('settings_test') }}" class="actions">
   <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">

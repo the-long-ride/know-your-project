@@ -14,6 +14,7 @@ NEO4J = "Neo4j"
 MODELS = "Local models"
 MCP = "MCP server"
 DOCUMENTS = "Documents"
+PRIVACY = "Privacy"
 
 
 def _meta(group: str, *, secret: bool = False) -> dict[str, Any]:
@@ -181,6 +182,26 @@ class Settings(BaseModel):
         ge=1,
         description="Rows read from each worksheet; the rest of a large sheet is cut off.",
         json_schema_extra=_meta(DOCUMENTS),
+    )
+    # Both default to false: what they name is masked before it is cached, sent to a
+    # model or embedded, so it never reaches the knowledge base.
+    collect_secrets: bool = Field(
+        default=False,
+        description=(
+            "Keep API keys, tokens, passwords, connection strings and private keys in indexed "
+            "text. When false (the default) they are masked before storage, extraction and "
+            "embedding."
+        ),
+        json_schema_extra=_meta(PRIVACY),
+    )
+    collect_user_info: bool = Field(
+        default=False,
+        description=(
+            "Keep user information (e-mail addresses, phone numbers, national ids and "
+            "@mentions in Azure DevOps work items) in indexed text. When false (the default) "
+            "it is masked before storage, extraction and embedding."
+        ),
+        json_schema_extra=_meta(PRIVACY),
     )
     mcp_jwt_jwks_uri: AnyHttpUrl = Field(
         description="JWKS document that signs MCP bearer tokens.", json_schema_extra=_meta(MCP)

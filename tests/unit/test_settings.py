@@ -174,6 +174,15 @@ def test_document_settings_defaults() -> None:
     assert settings.spreadsheet_max_rows_per_sheet == 500
 
 
+def test_privacy_settings_default_to_not_collecting() -> None:
+    settings = Settings(**_VALID_KWARGS)  # type: ignore[arg-type]
+    assert settings.collect_secrets is False
+    assert settings.collect_user_info is False
+    groups = {field.name: field.group for field in setting_fields()}
+    assert groups["collect_secrets"] == "Privacy"
+    assert groups["collect_user_info"] == "Privacy"
+
+
 def test_document_settings_are_grouped_for_the_settings_ui() -> None:
     groups = {field.name: field.group for field in setting_fields()}
     assert groups["document_conversion_enabled"] == "Documents"

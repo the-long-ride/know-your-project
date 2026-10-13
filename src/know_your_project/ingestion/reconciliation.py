@@ -9,7 +9,11 @@ import httpx
 from know_your_project.domain.artifacts import SourceArtifact
 from know_your_project.domain.environments import Environment
 from know_your_project.domain.ids import ArtifactId, ProjectId, ReleaseId
-from know_your_project.extraction.converters import DocumentConversionError, DocumentConverters
+from know_your_project.extraction.converters import (
+    DocumentConversionError,
+    DocumentConverters,
+    Redactor,
+)
 from know_your_project.extraction.parsers.csproj import is_project_path
 from know_your_project.extraction.parsers.i18n_json import is_translation_json_path
 from know_your_project.extraction.parsers.razor import is_razor_path
@@ -106,8 +110,10 @@ class ReconciliationService:
         release_limit: int | None = None,
         excluded_patterns: Iterable[str] = DEFAULT_EXCLUDED_PATTERNS,
         converters: DocumentConverters | None = None,
+        redactor: Redactor | None = None,
     ) -> None:
         self._client = client
+        self._redactor = redactor or Redactor()
         # None: binary documents stay ignored, as before conversion existed.
         self._converters = converters
         # Vendored/generated paths never collected (ingestion/exclusions.py);
@@ -267,7 +273,12 @@ class ReconciliationService:
             project, work_item_id, payload
         )
         artifact = work_item_artifact(
-            ProjectId(project), payload, comments=comments, images=images, attachments=attachments
+            ProjectId(project),
+            payload,
+            comments=comments,
+            images=images,
+            attachments=attachments,
+            redactor=self._redactor,
         )
         await self._pipeline.persist_project_artifact(ProjectId(project), artifact)
         await self._checkpoints.set(project, _WORK_ITEM_REPOSITORY, key, revision)

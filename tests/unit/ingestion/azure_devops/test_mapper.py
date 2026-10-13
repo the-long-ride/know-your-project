@@ -1,6 +1,7 @@
 import pytest
 
 from know_your_project.domain.ids import ProjectId
+from know_your_project.extraction.converters import Redactor
 from know_your_project.ingestion.azure_devops.mapper import (
     AttachmentRef,
     ConvertedAttachment,
@@ -93,6 +94,27 @@ _MENTION = (
     '<a href="#" data-vss-mention="version:2.0,00000000-0000-0000-0000-000000000000">'
     "@Test Person</a>"
 )
+
+
+def test_mentions_and_contact_details_are_kept_when_user_info_is_allowed() -> None:
+    artifact = work_item_artifact(ProjectId("p"), {
+        "id": 1, "rev": 1,
+        "fields": {
+            "System.Title": "T",
+            "System.Description": f"<p>Ask {_MENTION} at ola@example.no</p>",
+        },
+    }, redactor=Redactor(mask_user_info=False))
+    assert "Ask @Test Person at ola@example.no" in artifact.content
+
+
+def test_secrets_in_work_items_are_masked_unless_allowed() -> None:
+    payload = {
+        "id": 1, "rev": 1,
+        "fields": {"System.Title": "T", "System.Description": "<p>password=Hunter2xyz</p>"},
+    }
+    assert "Hunter2xyz" not in work_item_artifact(ProjectId("p"), payload).content
+    allowed = work_item_artifact(ProjectId("p"), payload, redactor=Redactor(mask_secrets=False))
+    assert "password=Hunter2xyz" in allowed.content
 
 
 def test_mentions_are_masked_in_description_and_comments() -> None:

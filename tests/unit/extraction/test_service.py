@@ -5,6 +5,7 @@ import pytest
 
 from know_your_project.domain.artifacts import FactCandidate, Provenance, SourceArtifact
 from know_your_project.domain.ids import ArtifactId, ProjectId
+from know_your_project.extraction.converters import Redactor
 from know_your_project.extraction.models import DeterministicFacts, ParsedArtifact
 from know_your_project.extraction.service import ExtractionService, UnsupportedArtifactError
 
@@ -52,6 +53,35 @@ async def test_extraction_producing_no_facts_returns_an_empty_list() -> None:
     extractor.extract.return_value = []
     service = ExtractionService([_Parser()], extractor)
     assert await service.extract(_artifact()) == []
+
+
+def _artifact_with(content: str) -> SourceArtifact:
+    return _artifact().model_copy(update={"content": content})
+
+
+async def test_secrets_and_user_info_never_reach_the_model_by_default() -> None:
+    extractor = AsyncMock()
+    extractor.extract.return_value = []
+    service = ExtractionService([_Parser()], extractor)
+
+    await service.extract(_artifact_with("password=Hunter2xyz owner ola@example.no"))
+
+    sent = extractor.extract.await_args.args[0]
+    assert sent.semantic_text == "password=[secret] owner [email]"
+
+
+async def test_the_model_sees_what_the_settings_allow() -> None:
+    extractor = AsyncMock()
+    extractor.extract.return_value = []
+    service = ExtractionService(
+        [_Parser()], extractor, Redactor(mask_secrets=False, mask_user_info=False)
+    )
+
+    await service.extract(_artifact_with("password=Hunter2xyz owner ola@example.no"))
+
+    assert extractor.extract.await_args.args[0].semantic_text == (
+        "password=Hunter2xyz owner ola@example.no"
+    )
 
 
 async def test_deleted_artifact_is_not_sent_to_llm() -> None:

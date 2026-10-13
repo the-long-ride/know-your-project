@@ -2,7 +2,7 @@ import importlib.util
 from collections.abc import Sequence
 from typing import Protocol
 
-from know_your_project.extraction.converters.redaction import redact
+from know_your_project.extraction.converters.redaction import Redactor, redact
 from know_your_project.extraction.converters.suffixes import PDF_SUFFIXES, SPREADSHEET_SUFFIXES
 from know_your_project.infrastructure.logging import audit
 
@@ -22,8 +22,11 @@ class DocumentConverter(Protocol):
 class DocumentConverters:
     """Routes a file to the converter that owns its suffix and redacts what comes back."""
 
-    def __init__(self, converters: Sequence[DocumentConverter]) -> None:
+    def __init__(
+        self, converters: Sequence[DocumentConverter], redactor: Redactor | None = None
+    ) -> None:
         self._converters = tuple(converters)
+        self._redactor = redactor or Redactor()
         # Read once per file by the collectors, so built here rather than on each access.
         self.suffixes = tuple(
             suffix for converter in self._converters for suffix in converter.suffixes
@@ -37,7 +40,7 @@ class DocumentConverters:
         if converter is None:
             raise ValueError(f"No document converter for {name!r}")
         # Redact here, not per converter, so no converter can forget it.
-        return redact(await converter.convert(data, name))
+        return self._redactor(await converter.convert(data, name))
 
     async def aclose(self) -> None:
         for converter in self._converters:
@@ -65,6 +68,7 @@ def default_converters(
     timeout_seconds: float,
     max_rows_per_sheet: int,
     convert_images: bool = True,
+    redactor: Redactor | None = None,
 ) -> DocumentConverters:
     """Every converter whose library is installed.
 
@@ -103,7 +107,7 @@ def default_converters(
                 timeout_seconds=timeout_seconds,
             )
         )
-    return DocumentConverters(converters)
+    return DocumentConverters(converters, redactor)
 
 
 def _audit_unavailable(suffixes: tuple[str, ...]) -> None:
@@ -115,6 +119,7 @@ __all__ = [
     "DocumentConversionError",
     "DocumentConverter",
     "DocumentConverters",
+    "Redactor",
     "default_converters",
     "redact",
 ]

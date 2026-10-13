@@ -109,6 +109,8 @@ The key never leaves your machine and is not a real trust anchor, so never point
 - `document_convert_images`: `true`. Set it to `false` to skip image files and keep Excel and PDF conversion.
 - `document_max_bytes`: `20971520` (20 MiB). Larger files are not downloaded.
 - `spreadsheet_max_rows_per_sheet`: `500`.
+- `collect_secrets`: `false`. Secrets (keys, tokens, passwords, connection strings) are masked before indexing. See "Optional: documents, spreadsheets and images".
+- `collect_user_info`: `false`. E-mail addresses, phone numbers, national IDs and @mentions are masked before indexing.
 - `azdo_repositories`: empty, which disables Git sync. Set it to comma-separated repo IDs or names to enable it.
 - `azdo_environments`: `PROD:refs/heads/main:release`, a single production environment (see below). Use your real default branch, e.g. `refs/heads/master`.
 - `azdo_release_tag_pattern`: `refs/tags/v?\d+(\.\d+){1,2}`. It matches final version tags only (`1.01`, `3.244.0`), not `-alpha`/`-beta`/`-rc` builds or sprint/feature tags.
@@ -174,7 +176,12 @@ Git sync can also read Excel (`.xlsx`), PDF and image (`.png`, `.jpg`, `.jpeg`) 
 
 Limits: two are settings in the Documents group, the spreadsheet row limit (`spreadsheet_max_rows_per_sheet`, 500 rows per sheet) and the download size limit (`document_max_bytes`, 20 MiB; larger files are not downloaded). The others are fixed in code: PDFs are cut at their first 200 pages, spreadsheets scan at most 10,000 rows and 100 columns per sheet, and at most 20 convertible attachments and embedded images are converted per work item (embedded images first; the rest are skipped and logged).
 
-Agree the redaction rules with the AI team before enabling this on real data: spreadsheets and screenshots often contain personal or commercial information. Redaction currently masks e-mail addresses, `+`-prefixed phone numbers, Norwegian and Swedish national ID numbers, and @mentions; plain-formatted local phone numbers and personal names in free text are not masked.
+Agree the redaction rules with the AI team before using this on real data: spreadsheets and screenshots often contain personal or commercial information. Redaction is controlled by two settings in the Privacy group, both `false` by default, which means the information is masked and never reaches storage, the extraction model or the knowledge base:
+
+- `collect_secrets`: masks private key blocks, JWTs, AWS, GitHub, Slack and `sk-` keys, Azure DevOps personal access tokens, `Bearer` tokens, and the value in `password=`, `apiKey:`, `AccountKey=`, `token=` and similar pairs.
+- `collect_user_info`: masks e-mail addresses, `+`-prefixed phone numbers, Norwegian and Swedish national ID numbers, and @mentions in work items.
+
+Set one to `true` only when that information is meant to be indexed. It applies to converted documents, work items and every text sent to the model, including Markdown and source files. Plain-formatted local phone numbers and personal names in free text are not masked. Azure DevOps identity fields (assigned to, created by, comment authors) are never collected.
 
 Applying this to existing data: content that is already synced and unchanged is not reprocessed. Work items keep their previous text until their revision changes, enabling document conversion later does not collect binary files that have not changed, and changing `local_vision_model` or `spreadsheet_max_rows_per_sheet` does not re-convert files that were already converted. To apply new rendering or conversion settings to everything, run `kyp reset` (see "Resetting local state for a clean re-sync"): it deletes the sync state and the graph (use `--no-graph` to keep the graph), keeps your settings, and the next `kyp sync` re-reads everything.
 
