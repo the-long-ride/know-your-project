@@ -74,14 +74,19 @@ class SqliteRevisionStore:
             )
             await db.commit()
 
-    async def get_release(self, project: ProjectId, release_id: ReleaseId) -> Release | None:
+    async def get_release(
+        self, project: ProjectId, release_id: ReleaseId, *, any_status: bool = False
+    ) -> Release | None:
         # Status-filtered like get_latest_release: an explicitly named
         # release that is still "indexing"/"pending"/"failed" must not be
-        # served as if it were authoritative (spec section 13.3).
+        # served as if it were authoritative (spec section 13.3). Indexing
+        # itself passes any_status: it needs the record of a release that is
+        # not ready yet, or one that finished "partial".
+        status_filter = "" if any_status else " AND status='ready'"
         async with aiosqlite.connect(self._path) as db:
             cur = await db.execute(
                 "SELECT tag,commit_sha,effective_at,predecessor FROM releases "
-                "WHERE project=? AND release_id=? AND status='ready'",
+                f"WHERE project=? AND release_id=?{status_filter}",
                 (str(project), str(release_id)),
             )
             row = await cur.fetchone()

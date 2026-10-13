@@ -138,6 +138,43 @@ async def test_re_syncing_an_already_ready_tag_keeps_its_original_predecessor(tm
     assert release.predecessor == "v1.0.0"  # unchanged, not "v1.1.0" (itself)
 
 
+async def test_retrying_a_partial_release_keeps_its_original_predecessor(tmp_path) -> None:
+    """A release that finished with failed files is "partial", not "ready". A
+    retry used to look for an existing record among ready releases only, find
+    none, and take the latest ready-or-partial release as its predecessor:
+    itself."""
+    db_path = str(tmp_path / "state.db")
+    revision_store = SqliteRevisionStore(db_path)
+    await revision_store.initialize()
+    checkpoints = SqliteCheckpointStore(db_path)
+    await checkpoints.initialize()
+    for tag, sha, status in (("v1.0.0", "a" * 40, "ready"), ("v1.1.0", "b" * 40, "partial")):
+        await revision_store.save_release(Release(
+            project_id=ProjectId("p"), release_id=ReleaseId(tag), tag=tag, commit_sha=sha,
+            effective_at=datetime(2026, 9, 1 if tag == "v1.0.0" else 2, tzinfo=UTC),
+            predecessor=ReleaseId("v1.0.0") if tag == "v1.1.0" else None,
+        ))
+        await revision_store.set_release_status(ProjectId("p"), ReleaseId(tag), status)
+
+    client = AsyncMock()
+    client.get_commit.return_value = {"committer": {"date": "2026-09-02T00:00:00Z"}}
+    client.changed_files.return_value = []
+    pipeline = AsyncMock()
+    svc = ReconciliationService(
+        client=client, checkpoints=checkpoints, pipeline=pipeline, revision_store=revision_store
+    )
+
+    await svc.sync_ref("p", "r", "refs/tags/v1.1.0", None, "b" * 40)
+
+    release = pipeline.persist.await_args.kwargs["release"]
+    assert release.predecessor == "v1.0.0"
+    client.changed_files.assert_awaited_once_with("r", "a" * 40, "b" * 40)
+    stored = await revision_store.get_release(
+        ProjectId("p"), ReleaseId("v1.1.0"), any_status=True
+    )
+    assert stored is not None and stored.predecessor == "v1.0.0"
+
+
 async def test_sync_current_ref_syncs_the_resolved_commit_not_the_tag_object() -> None:
     client = AsyncMock()
     client.get_ref.return_value = GitRef(name="refs/tags/v1", object_id="c" * 40)

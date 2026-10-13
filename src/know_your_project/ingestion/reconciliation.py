@@ -423,11 +423,18 @@ class ReconciliationService:
         # release" can resolve to this exact release once it is itself
         # ready and latest, making it its own predecessor and permanently
         # emptying its release-changes diff.
-        existing = await self._revision_store.get_release(project_id, release_id)
+        # Any status: a release that finished "partial" has a record too, and
+        # looking only at ready ones made a retry of it pick "the latest
+        # release", which by then was the release itself.
+        existing = await self._revision_store.get_release(
+            project_id, release_id, any_status=True
+        )
         if existing is not None:
             predecessor = existing.predecessor
             base_commit = (
-                await self._revision_store.get_release(project_id, predecessor)
+                await self._revision_store.get_release(
+                    project_id, predecessor, any_status=True
+                )
                 if predecessor is not None
                 else None
             )
