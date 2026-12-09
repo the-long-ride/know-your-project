@@ -115,6 +115,11 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
         token_verifier=token_verifier,
         webhook_secret=settings.azdo_webhook_secret,
         webhook_handler=webhook_handler,
+        code_mode_enabled=settings.mcp_code_mode_enabled,
+        code_mode_admin_token=(
+            settings.mcp_code_mode_admin_token.get_secret_value()
+            if settings.mcp_code_mode_admin_token is not None else None
+        ),
     )
     return Runtime(
         mcp=mcp,

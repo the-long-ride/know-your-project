@@ -471,6 +471,15 @@ It does not return arbitrary raw chunks from source code.
 
 The MCP response is evidence/context, not a final natural-language answer. Claude/Codex is responsible for synthesis, explanation, and conversational formatting.
 
+### 11.3 Optional Local Code Mode
+
+The seven direct tools remain available as before. Code Mode is disabled by default; when enabled,
+it adds a single read-only `code_mode` tool that composes only these queries. It interprets a bounded
+data-only language with no runtime or arbitrary code execution. Direct parameter validation and the
+request's existing JWT scope and project checks apply to every step. A separately authenticated
+loopback operator page may toggle availability for the current process. MCP credentials never
+authorize that page.
+
 ## 12. Authentication and Authorization
 
 The MCP service must support organization-controlled authentication. The initial design keeps the identity provider abstract; Entra ID/OIDC is the preferred enterprise deployment path.

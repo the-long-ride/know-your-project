@@ -1,4 +1,4 @@
-from pydantic import AnyHttpUrl, Field
+from pydantic import AnyHttpUrl, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,6 +26,8 @@ class Settings(BaseSettings):
     mcp_jwt_audience: str
     mcp_resource_server_url: AnyHttpUrl = AnyHttpUrl("http://127.0.0.1:8000/mcp")
     mcp_required_scopes: str = ""
+    mcp_code_mode_enabled: bool = False
+    mcp_code_mode_admin_token: SecretStr | None = None
     checkpoint_db: str = "./data/state.db"
 
     @staticmethod

@@ -32,7 +32,7 @@ Graphiti is an internal module behind the project knowledge interface. The appli
 
 The service uses the official Model Context Protocol Python SDK v2 (`mcp>=2.2,<3`) and negotiates the current `2026-07-28` protocol. Streamable HTTP is served at `/mcp` in stateless JSON-response mode.
 
-The public MCP surface is intentionally limited to exactly seven read-only tools:
+The default MCP surface contains seven read-only tools:
 
 - `search_project_knowledge`
 - `get_feature`
@@ -43,6 +43,35 @@ The public MCP surface is intentionally limited to exactly seven read-only tools
 - `get_screen_spec`
 
 Project-wide work-item knowledge and release-scoped software facts are searched together at the selected release timestamp. Live branch facts remain excluded from the public release query path.
+
+### Local Code Mode (optional)
+
+Code Mode is off by default. Set `MCP_CODE_MODE_ENABLED=true` before starting the service to
+advertise an additional read-only `code_mode` tool. The seven direct tools remain available
+regardless of this setting. The tool accepts a `script` in a small JavaScript-shaped syntax;
+it does not run JavaScript or require an external runner.
+
+```js
+const first = await tools.get_release_changes({"project":"payments","release":"v1"});
+const second = await tools.get_release_changes({"project":"payments","release":first.release});
+return second;
+```
+
+Use one `const name = await tools.tool_name({...});` binding per line and one final
+`return name;`. Arguments use quoted keys, JSON values, or an earlier result or its JSON field
+(`name.field`, `name.items[0]`). Scripts are limited to 4 KiB, eight calls, 64 KiB of cumulative
+results, and 15 seconds. Every call goes through the same JWT scope, project authorization,
+and argument validation as direct calls. There are no imports, loops, filesystem, network,
+shell, credential, or raw-source operations in the language.
+
+To enable the local UI, set `MCP_CODE_MODE_ADMIN_TOKEN` to a separate random 32–128-character
+URL-safe secret, then open `http://127.0.0.1:8000/admin/code-mode` on the server's machine. Sign in
+as `operator` with that secret and select **Turn on** or **Turn off**. The page is unavailable without
+the secret, rejects remote and proxied requests, and does not accept MCP bearer tokens. Do not
+expose it through a reverse proxy. On deployments where the operator cannot reach the server's
+loopback directly, use the startup environment setting instead. UI changes apply only to the
+running process; restart restores `MCP_CODE_MODE_ENABLED`. Re-list tools or reconnect the client
+after toggling.
 
 ## Authentication
 
