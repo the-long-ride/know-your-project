@@ -312,6 +312,16 @@ def test_dashboard_renders_when_status_fails(harness: Harness) -> None:
     assert "database unavailable" in response.text
 
 
+def test_stop_button_asks_for_confirmation_and_durations_render(harness: Harness) -> None:
+    login(harness.client)
+    harness.jobs.state.progress = {"done": 3, "total": 9, "elapsed": "1m06s", "eta": "17d03h05m"}
+    text = harness.client.get("/ui/").text
+    stop_form = text.split('action="/ui/sync/stop"')[1].split(">")[0]
+    assert "data-confirm=" in stop_form
+    assert "1m06s" in text
+    assert "17d03h05m" in text
+
+
 def test_dashboard_lists_settings_problems_and_recent_events(harness: Harness) -> None:
     login(harness.client)
     harness.jobs.state.events.append((0.0, "sync_progress", {"done": 3, "total": 9}))

@@ -52,6 +52,8 @@
     <div><dt>Done</dt><dd id="sync-done">{{ progress.get('done', 0) }} / {{ progress.get('total', 0) }}</dd></div>
     <div><dt>Skipped</dt><dd id="sync-skipped">{{ progress.get('skipped', 0) }}</dd></div>
     <div><dt>Failed</dt><dd id="sync-failed">{{ progress.get('failed', 0) }}</dd></div>
+    <div><dt>Tokens in / out</dt><dd id="sync-tokens">{{ progress.get('tokens_in', 0) }} / {{ progress.get('tokens_out', 0) }}</dd></div>
+    <div><dt>Model calls</dt><dd id="sync-calls">{{ progress.get('llm_calls', 0) }}</dd></div>
     <div><dt>Elapsed</dt><dd id="sync-elapsed">{{ progress.get('elapsed') | duration }}</dd></div>
     <div><dt>ETA</dt><dd id="sync-eta">{{ progress.get('eta') | duration }}</dd></div>
   </dl>
@@ -60,9 +62,9 @@
     <form method="post" action="{{ path_for('sync_start') }}" class="inline">
       <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
       <label>Ref <input name="ref" placeholder="blank = everything" size="28"></label>
-      <button type="submit" class="primary" id="sync-start"{% if running %} disabled{% endif %}>Start sync</button>
+      <button type="submit" class="primary" id="sync-start"{% if running %} disabled{% endif %}>Start / resume sync</button>
     </form>
-    <form method="post" action="{{ path_for('sync_stop') }}" class="inline">
+    <form method="post" action="{{ path_for('sync_stop') }}" class="inline" data-confirm="Stop the sync? Finished files are kept, and Start sync resumes from where it stopped.">
       <input type="hidden" name="{{ csrf_field }}" value="{{ csrf_token }}">
       <button type="submit" class="danger" id="sync-stop"{% if not running %} disabled{% endif %}>Stop</button>
     </form>

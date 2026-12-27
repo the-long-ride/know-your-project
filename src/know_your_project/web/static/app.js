@@ -14,6 +14,8 @@
   }
 
   function duration(value) {
+    // Sync events carry durations already formatted ("1m06s").
+    if (typeof value === "string" && value) { return value; }
     if (typeof value !== "number" || value < 0) { return "–"; }
     var s = Math.floor(value);
     var h = Math.floor(s / 3600);
@@ -56,6 +58,8 @@
     setText("sync-done", (p.done || 0) + " / " + (p.total || 0));
     setText("sync-skipped", String(p.skipped || 0));
     setText("sync-failed", String(p.failed || 0));
+    setText("sync-tokens", (p.tokens_in || 0) + " / " + (p.tokens_out || 0));
+    setText("sync-calls", String(p.llm_calls || 0));
     setText("sync-elapsed", duration(p.elapsed));
     setText("sync-eta", duration(p.eta));
   }
@@ -106,6 +110,14 @@
     };
   }
 
+  // A form with data-confirm asks before it is sent (the CSP rules out inline handlers).
+  function confirmations() {
+    document.addEventListener("submit", function (event) {
+      var message = event.target.getAttribute && event.target.getAttribute("data-confirm");
+      if (message && !window.confirm(message)) { event.preventDefault(); }
+    });
+  }
+
   function resetConfirmation() {
     var input = byId("reset-confirm");
     var button = byId("reset-submit");
@@ -119,6 +131,7 @@
   document.addEventListener("DOMContentLoaded", function () {
     var panel = byId("sync-panel");
     if (panel) { liveProgress(panel); }
+    confirmations();
     resetConfirmation();
   });
 })();

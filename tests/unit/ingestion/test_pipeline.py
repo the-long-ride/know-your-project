@@ -293,6 +293,34 @@ async def test_persist_logs_progress_with_counts_and_eta(tmp_path, monkeypatch) 
 
 
 
+async def test_a_resume_reports_progress_while_it_skips_finished_files(
+    tmp_path, monkeypatch
+) -> None:
+    """After a stop, thousands of files are skipped before the first new one;
+    the display must move during that stretch instead of sitting at 0%."""
+    from know_your_project.ingestion import pipeline as pipeline_module
+
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(pipeline_module, "audit", lambda event, **f: events.append((event, f)))
+    checkpoints = SqliteCheckpointStore(str(tmp_path / "state.db"))
+    await checkpoints.initialize()
+    artifacts = [_artifact(f"a{i}", str(i)) for i in range(60)]
+    for artifact in artifacts:
+        await checkpoints.set_fingerprint(
+            "p", "r", "refs/heads/main", str(artifact.artifact_id),
+            pipeline_module.content_fingerprint(artifact),
+        )
+
+    await _pipeline(checkpoints=checkpoints).persist(
+        project_id="p", repository_name="r", ref="refs/heads/main", sha="a" * 40,
+        artifacts=artifacts, release=None,
+    )
+
+    progress = [f for e, f in events if e == "sync_progress"]
+    assert [(f["done"], f["skipped"]) for f in progress] == [(25, 25), (50, 50)]
+    assert progress[0]["eta"] == "–"
+
+
 def _pending(name: str, blob: str, content: str = "") -> tuple[PendingArtifact, AsyncMock]:
     load = AsyncMock(return_value=_artifact(name, content))
     return PendingArtifact(

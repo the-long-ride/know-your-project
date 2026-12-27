@@ -12,6 +12,7 @@ from know_your_project.domain.ids import ArtifactId, ProjectId
 from know_your_project.extraction.llm import ModelServerUnavailableError
 from know_your_project.extraction.service import ExtractionService, UnsupportedArtifactError
 from know_your_project.infrastructure.logging import audit
+from know_your_project.infrastructure.usage import TokenUsage, token_usage
 from know_your_project.ingestion.checkpoints import SqliteCheckpointStore
 from know_your_project.ingestion.models import PendingArtifact
 from know_your_project.knowledge.interfaces import KnowledgeRepository
@@ -46,6 +47,11 @@ class PartialReleaseSyncError(Exception):
 def content_fingerprint(artifact: SourceArtifact) -> str:
     marker = "deleted" if artifact.deleted else "present"
     return hashlib.sha256(f"{marker}\0{artifact.content}".encode()).hexdigest()
+
+
+# A resume skips thousands of finished files in a row; without a report every
+# so often the progress display would sit still until the first new file.
+_SKIP_PROGRESS_EVERY = 25
 
 
 def _duration(seconds: float) -> str:
@@ -221,10 +227,12 @@ class IngestionPipeline:
         failed: int,
         started: float,
         processed: int,
+        tokens0: TokenUsage,
     ) -> None:
         # Skipped artifacts take no time, so the ETA is the average time of
         # the artifacts actually extracted this run, times what's left.
         elapsed = monotonic() - started
+        tokens = token_usage().since(tokens0)
         audit(
             "sync_progress",
             ref=ref,
@@ -234,8 +242,12 @@ class IngestionPipeline:
             percent=round(100 * index / total, 1),
             skipped=skipped,
             failed=failed,
+            llm_calls=tokens.calls,
+            tokens_in=tokens.prompt_tokens,
+            tokens_out=tokens.completion_tokens,
             elapsed=_duration(elapsed),
-            eta=_duration(elapsed / processed * (total - index)),
+            # Nothing extracted yet (a resume still skipping): no average to go on.
+            eta=_duration(elapsed / processed * (total - index)) if processed else "–",
         )
 
     async def persist(
@@ -261,6 +273,7 @@ class IngestionPipeline:
         processed = 0
         total = len(artifacts)
         started = monotonic()
+        tokens0 = token_usage()
         audit(
             "sync_started",
             project_id=project_id,
@@ -285,6 +298,11 @@ class IngestionPipeline:
                 # Checked against the blob id before downloading anything.
                 if done is not None and done == item.fingerprint:
                     resumed += 1
+                    if resumed % _SKIP_PROGRESS_EVERY == 0:
+                        self._audit_progress(
+                            ref, item.artifact_id, index, total, resumed, len(failures),
+                            started, processed, tokens0,
+                        )
                     continue
                 try:
                     artifact = await item.load()
@@ -312,7 +330,7 @@ class IngestionPipeline:
                     )
                     self._audit_progress(
                         ref, item.artifact_id, index, total, resumed, len(failures),
-                        started, processed,
+                        started, processed, tokens0,
                     )
                     continue
                 fingerprint = item.fingerprint or content_fingerprint(artifact)
@@ -328,6 +346,11 @@ class IngestionPipeline:
                         project_id, repository_name, ref, str(item.artifact_id), fingerprint
                     )
                 resumed += 1
+                if resumed % _SKIP_PROGRESS_EVERY == 0:
+                    self._audit_progress(
+                        ref, item.artifact_id, index, total, resumed, len(failures),
+                        started, processed, tokens0,
+                    )
                 continue
             ok = await self._persist_one(
                 project=project,
@@ -354,7 +377,7 @@ class IngestionPipeline:
                 )
             self._audit_progress(
                 ref, artifact.artifact_id, index, total, resumed, len(failures),
-                started, processed,
+                started, processed, tokens0,
             )
 
         audit(
@@ -366,6 +389,9 @@ class IngestionPipeline:
             skipped=resumed,
             extracted=processed - len(failures),
             failed=len(failures),
+            llm_calls=(tokens := token_usage().since(tokens0)).calls,
+            tokens_in=tokens.prompt_tokens,
+            tokens_out=tokens.completion_tokens,
             elapsed=_duration(monotonic() - started),
         )
         if release is not None and successor is not None:

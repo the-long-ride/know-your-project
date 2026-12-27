@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from know_your_project.domain.artifacts import FactCandidate
 from know_your_project.infrastructure.logging import audit
+from know_your_project.infrastructure.usage import record_tokens
 
 from .models import ParsedArtifact
 
@@ -45,6 +46,18 @@ def _as_text(value: Any) -> Any:
 # Failures meaning the server itself is gone (not running, restarting, or
 # dropped the connection), as opposed to a slow or bad answer for one artifact.
 _UNREACHABLE = (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError)
+
+
+def _record_usage(response: httpx.Response) -> None:
+    """Count the tokens the server says it used; a server that omits `usage`
+    still counts as a call."""
+    try:
+        usage = response.json().get("usage") or {}
+        prompt = int(usage.get("prompt_tokens") or 0)
+        completion = int(usage.get("completion_tokens") or 0)
+    except (ValueError, AttributeError, TypeError):
+        prompt = completion = 0
+    record_tokens(prompt, completion)
 
 
 class ModelServerUnavailableError(RuntimeError):
@@ -106,6 +119,7 @@ class ChatCompletionsClient:
                     f"model {self._model!r} not served at {self._url} (404)"
                 )
             response.raise_for_status()
+            _record_usage(response)
             return response
         raise AssertionError("unreachable")
 

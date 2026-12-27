@@ -110,6 +110,9 @@ def _format_ts(value: object) -> str:
 
 
 def _format_duration(value: object) -> str:
+    if isinstance(value, str) and value:
+        # Sync events carry durations already formatted ("1m06s").
+        return value
     if not isinstance(value, int | float) or value < 0:
         return "–"
     seconds = int(value)
